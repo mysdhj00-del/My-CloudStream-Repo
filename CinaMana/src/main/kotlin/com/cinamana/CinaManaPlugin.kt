@@ -7,6 +7,6 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class CinaManaPlugin : Plugin() {
     override fun load(context: Context) {
-        registerMainAPI(CinaManaProvider())
+        registerMainAPI(CinaManaProvider(context))
     }
 }

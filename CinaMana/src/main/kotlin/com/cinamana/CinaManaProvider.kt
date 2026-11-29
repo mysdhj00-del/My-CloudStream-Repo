@@ -424,7 +424,7 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
     ): Pair<List<SearchResponse>, Boolean>? {
         return runCatching {
             val res = app.get(
-                "$mainUrl/wp-json/wp/v2/posts?categories=$catId&per_page=20&page=$page&orderby=date&order=desc&_embed=1",
+                "$mainUrl/wp-json/wp/v2/posts?categories=$catId&per_page=100&page=$page&orderby=date&order=desc&_embed=1",
                 headers = browserHeaders, interceptor = cloudflareKiller
             )
             if (res.code != 200) return null
@@ -437,7 +437,7 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             val totalPages = runCatching {
                 res.headers["X-WP-TotalPages"]?.toIntOrNull()
             }.getOrNull()
-            val hasNext = totalPages?.let { page < it } ?: (arr.length() == 20)
+            val hasNext = totalPages?.let { page < it } ?: (arr.length() == 100)
             items to hasNext
         }.getOrNull()
     }
@@ -494,18 +494,40 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         // /main/ HTML is the last-resort fallback for page 1 only.
         val listing = listingBaseUrl(request.name)
         if (listing != null) {
-            val url = if (page <= 1) listing else "$listing/page/$page/"
-            val res = runCatching {
-                app.get(url, headers = browserHeaders, interceptor = cloudflareKiller)
-            }.getOrNull()
-            if (res != null && res.code == 200) {
-                val items = parseListingCards(res.document, request.name)
+            // v6: FIVE listing pages per load (24 cards each = ~120
+            // cards), so each sideways scroll shows many more cards
+            // and paging keeps going through the thousands of
+            // pages. getMainPage page N covers listing pages
+            // (N-1)*5+1 .. N*5. Fetched SEQUENTIALLY (the site is
+            // flaky and rate-limits) — a failed page is skipped,
+            // the batch is NOT aborted, and /main/ is the fallback
+            // only when ALL five fail. hasNext comes from the last
+            // successfully fetched page in the batch.
+            val n = if (page < 1) 1 else page
+            val items = ArrayList<SearchResponse>()
+            val seen = HashSet<String>()
+            var lastOkPage = -1
+            var lastOkDoc: Document? = null
+            val firstListing = (n - 1) * 5 + 1
+            for (lp in firstListing..firstListing + 4) {
+                val url = if (lp <= 1) listing else "$listing/page/$lp/"
+                val res = runCatching {
+                    app.get(url, headers = browserHeaders, interceptor = cloudflareKiller)
+                }.getOrNull()
+                if (res == null || res.code != 200) continue
+                for (card in parseListingCards(res.document, request.name)) {
+                    if (seen.add(card.url)) items.add(card)
+                }
+                lastOkPage = lp
+                lastOkDoc = res.document
+            }
+            if (lastOkDoc != null) {
                 return newHomePageResponse(
-                    request.name, items, hasNext = listingHasNext(res.document, page)
+                    request.name, items, hasNext = listingHasNext(lastOkDoc, lastOkPage)
                 )
             }
-            // Listing fetch failed — fall through to the /main/
-            // HTML fallback for page 1 below.
+            // All five listing fetches failed — fall through to
+            // the /main/ HTML fallback for page 1 below.
         } else {
             val cats = runCatching { wpCategories() }.getOrNull()
             val cat = cats?.let { matchCategory(request.name, it) }

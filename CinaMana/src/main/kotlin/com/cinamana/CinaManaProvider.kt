@@ -1,6 +1,8 @@
 package com.cinamana
 
+import com.lagradost.cloudstream3.AnimeSearchResponse
 import com.lagradost.cloudstream3.Episode
+import com.lagradost.cloudstream3.MovieSearchResponse
 import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
@@ -10,6 +12,7 @@ import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SearchResponseList
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.fixUrl
 import com.lagradost.cloudstream3.fixUrlNull
@@ -83,7 +86,18 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   attaches the WebView's cookies (plus the site Origin) to every
  *   emitted link and emits ALL captured URLs as separate sources
  *   (cap 8) instead of only the best one.
- * - v5 (home pagination, playback untouched): the two main
+ * - v7 (one poster per series): the listing/search pages list
+ *   every EPISODE as its own card, so one series appears many
+ *   times. Cards are now grouped by series name (season/episode
+ *   markers stripped) — one card per series, the first (latest)
+ *   episode's URL and poster, renamed to the clean series name.
+ *   Movies pass through ungrouped. Grouping is per-batch/page.
+ *   load() also gains a best-effort WP REST search fallback: when
+ *   only one season was found, it searches the series name for
+ *   more episode posts and merges any new (season, episode) pairs.
+ * - v6 (more cards per load): listing sections fetch FIVE listing
+ *   pages per getMainPage call (~120 cards); REST sections use
+ *   per_page=100 (~100 cards); hasNext from the last good page.
  *   sections + Anime now use the site's REAL listing pages —
  *   /movies/, /series/ and /عالم-الأنمي/ (24 cards/page,
  *   /page/<N>/ pagination, hasNext from the next-page / «التالي»
@@ -176,6 +190,135 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             "Anime 🉐" -> TvType.Anime
             else -> TvType.Movie
         }
+    }
+
+    /**
+     * Series name for grouping episode cards (v7): the listing
+     * pages list every EPISODE as its own card, so one series
+     * appears many times. This strips the season / episode markers
+     * so every episode of one series maps to the same name.
+     * Returns null for MOVIES (never grouped). Works on a raw
+     * title (with a «فيلم»/«مسلسل»/«انمي» prefix) or on a cleaned
+     * card title (prefix already stripped — movies are then
+     * excluded by the card's TvType in groupSeriesCards).
+     * Examples: «مسلسل 9-1-1 الموسم التاسع – الحلقة 7» -> «9-1-1»;
+     * «مسلسل حب اسود الحلقة 41» -> «حب اسود»; «شراب التوت 149» ->
+     * «شراب التوت»; «انمي Fool Night – الحلقة 12 والأخيرة» ->
+     * «Fool Night»; «انمي Zombie Land Saga: Yumeginga Paradise –
+     * الحلقة 6» -> «Zombie Land Saga: Yumeginga Paradise»;
+     * «سيد الخواتم : خواتم القوة الموسم الاول الحلقة 8 مخلوط» ->
+     * «سيد الخواتم : خواتم القوة»; «فيلم Holiday Ever After 2026
+     * مترجم» -> null.
+     */
+    private fun seriesNameFromTitle(rawTitle: String): String? {
+        var t = norm(rawTitle)
+        if (t.isBlank()) return null
+        // (a) Movies are never grouped.
+        if (t == "فيلم" || t.startsWith("فيلم ")) return null
+        // (b) Strip a leading «مسلسل» / «انمي» prefix.
+        for (p in listOf("مسلسل", "انمي")) {
+            if (t == p) {
+                t = ""
+                break
+            }
+            if (t.startsWith(p + " ")) {
+                t = t.removePrefix(p).trim()
+                break
+            }
+        }
+        if (t.isBlank()) return null
+        // (c) Cut at the EARLIEST season/episode marker.
+        val markers = listOf("الموسم", "الحلقة", "الحلقه")
+        var cut = -1
+        for (m in markers) {
+            val i = t.indexOf(m)
+            if (i >= 0 && (cut < 0 || i < cut)) cut = i
+        }
+        if (cut >= 0) {
+            var name = t.substring(0, cut).trim()
+            // Strip a trailing dash/colon left behind by the cut
+            // («Fool Night –» -> «Fool Night»).
+            name = name.trimEnd('–', '—', '-', ':', '|', '·').trim()
+            if (name.isNotBlank()) return name
+        }
+        // (d) Strip a trailing episode number (1-3 digits, NOT a
+        // 4-digit year): «شراب التوت 149» -> «شراب التوت».
+        val trailing = Regex("""^(.*)\s+(\d{1,3})$""").find(t)
+        if (trailing != null) {
+            val name = trailing.groupValues[1].trim()
+            if (name.isNotBlank()) return name
+        }
+        // (e) No markers: the title itself is the series name
+        // (unique per series, so nothing merges wrongly).
+        return t
+    }
+
+    /** Year of a card: the concrete response classes carry it (the
+     * SearchResponse interface does not); fall back to the year in
+     * the card's title for any other implementation. */
+    private fun cardYear(card: SearchResponse): Int? = when (card) {
+        is MovieSearchResponse -> card.year
+        is TvSeriesSearchResponse -> card.year
+        is AnimeSearchResponse -> card.year
+        else -> yearOf(card.name)
+    }
+
+    /** Rebuild a card with a new display title, keeping its URL,
+     * poster, year and type. SearchResponse.name is read-only, so
+     * the card must be rebuilt through the matching builder. */
+    private fun rebuildCardWithName(card: SearchResponse, newName: String): SearchResponse {
+        val poster = card.posterUrl
+        val year = cardYear(card)
+        return when (card.type) {
+            TvType.Anime -> newAnimeSearchResponse(newName, card.url, TvType.Anime) {
+                this.posterUrl = poster
+                this.year = year
+            }
+            TvType.Movie -> newMovieSearchResponse(newName, card.url, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
+            }
+            else -> newTvSeriesSearchResponse(newName, card.url, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        }
+    }
+
+    /**
+     * One card per series (v7): the listing/search pages list every
+     * EPISODE as its own card, so one series appears many times
+     * («مسلسل 9-1-1 الموسم التاسع – الحلقة 7», «حب اسود الحلقة
+     * 41», «شراب التوت 149»). Group by the normalized series name
+     * and keep ONE card per series — the FIRST occurrence (the
+     * listing is latest-first, so the first is the latest episode)
+     * — renamed to the clean series name, keeping its URL (that
+     * episode's watch page — load() shows the episodes) and its
+     * poster (episodes of one series share the poster). Movies
+     * (TvType.Movie) pass through UNGROUPED and unchanged. Input
+     * order of first occurrences is preserved. Grouping is
+     * per-batch/page: a series whose episodes span two batches can
+     * appear once per batch.
+     */
+    private fun groupSeriesCards(cards: List<SearchResponse>): List<SearchResponse> {
+        val out = ArrayList<SearchResponse>()
+        val seenSeries = HashSet<String>()
+        for (card in cards) {
+            // Movies are never grouped.
+            if (card.type == TvType.Movie) {
+                out.add(card)
+                continue
+            }
+            val seriesName = seriesNameFromTitle(card.name)
+            if (seriesName == null) {
+                out.add(card)
+                continue
+            }
+            val key = seriesName.lowercase().replace(Regex("\\s+"), " ")
+            if (!seenSeries.add(key)) continue
+            out.add(rebuildCardWithName(card, seriesName))
+        }
+        return out
     }
 
     private val bgUrlRegex = Regex("""url\(\s*['"]?([^'")]+)['"]?\s*\)""")
@@ -309,7 +452,9 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             val card = runCatching { buildCard(el, section) }.getOrNull()
             if (card != null) out.add(card)
         }
-        return out
+        // v7: one card per series (episodes of one series share one
+        // poster — no duplicate cards under the episode's name).
+        return groupSeriesCards(out)
     }
 
     // ---------- home (v5: listing pages; REST for Turkish/Horror) ----------
@@ -438,7 +583,8 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
                 res.headers["X-WP-TotalPages"]?.toIntOrNull()
             }.getOrNull()
             val hasNext = totalPages?.let { page < it } ?: (arr.length() == 100)
-            items to hasNext
+            // v7: one card per series (group the wpPostCard results).
+            groupSeriesCards(items) to hasNext
         }.getOrNull()
     }
 
@@ -474,7 +620,8 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             if (!seen.add(card.url)) continue
             out.add(card)
         }
-        return out
+        // v7: one card per series on this page.
+        return groupSeriesCards(out)
     }
 
     /** hasNext for a listing page: a link to the next page (its
@@ -522,8 +669,13 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
                 lastOkDoc = res.document
             }
             if (lastOkDoc != null) {
+                // v7: group WITHIN the batch — a series whose
+                // episodes span several listing pages still appears
+                // once (grouping per page alone would leave one card
+                // per page for it).
                 return newHomePageResponse(
-                    request.name, items, hasNext = listingHasNext(lastOkDoc, lastOkPage)
+                    request.name, groupSeriesCards(items),
+                    hasNext = listingHasNext(lastOkDoc, lastOkPage)
                 )
             }
             // All five listing fetches failed — fall through to
@@ -614,7 +766,9 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             res.headers["X-WP-TotalPages"]?.toIntOrNull()
         }.getOrNull()
         val hasNext = totalPages?.let { page < it } ?: (arr.length() == 100)
-        return fresh.toNewSearchResponseList(hasNext)
+        // v7: one card per series (episodes of one series share one
+        // poster — no duplicate cards under the episode's name).
+        return groupSeriesCards(fresh).toNewSearchResponseList(hasNext)
     }
 
     /** The ?s= HTML search (v1-v3 behaviour), kept as the fallback
@@ -642,7 +796,8 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         val hasNext = doc.select("a[href]").any {
             it.attr("href").contains("paged=${page + 1}")
         } || doc.select("a").any { norm(it.text()).contains("التالي") }
-        return fresh.toNewSearchResponseList(hasNext)
+        // v7: one card per series.
+        return groupSeriesCards(fresh).toNewSearchResponseList(hasNext)
     }
 
     // ---------- detail ----------
@@ -968,6 +1123,53 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         // container (data-season, season-N id/class, onclick,
         // data-episodes JSON, hidden per-season list).
         runCatching { parseSeasonButtonData(doc, episodes, seenEp) }
+        // Best-effort (v7): if only ONE season was found, ask the WP
+        // REST API for more episodes of this series — the site's
+        // search index holds episode posts the watch page does not
+        // list (the season buttons swap the list via JS, so other
+        // seasons' links may not be in the page at all). One
+        // attempt, silent on failure. Only for series/anime
+        // (episodes.isNotEmpty() — a movie has no episodes).
+        if (episodes.isNotEmpty()) {
+            val seasonsFound = episodes.mapNotNull { it.season }.toSet()
+            if (seasonsFound.size < 2) {
+                runCatching {
+                    val seriesName = seriesNameFromTitle(rawTitle) ?: title
+                    val q = URLEncoder.encode(seriesName, "UTF-8")
+                    val res = app.get(
+                        "$mainUrl/wp-json/wp/v2/posts?search=$q&per_page=100&_embed=1",
+                        headers = browserHeaders, interceptor = cloudflareKiller
+                    )
+                    if (res.code == 200) {
+                        val arr = JSONArray(res.text)
+                        for (i in 0 until arr.length()) {
+                            val post = arr.optJSONObject(i) ?: continue
+                            val postTitle = stripHtml(
+                                post.optJSONObject("title")?.optString("rendered").orEmpty()
+                            )
+                            val link = post.optString("link").trim()
+                            if (!link.contains("watch=")) continue
+                            val s = seasonFromText(postTitle) ?: 1
+                            val epNum = Regex("""الحلقة\s*(\d{1,4})""").find(postTitle)
+                                ?.groupValues?.get(1)?.toIntOrNull()
+                                ?: Regex("""(?i)\bEP\s*(\d{1,4})""").find(postTitle)
+                                    ?.groupValues?.get(1)?.toIntOrNull()
+                                ?: Regex("""(\d{1,3})\s*$""").find(postTitle)
+                                    ?.groupValues?.get(1)?.toIntOrNull() ?: continue
+                            if (!seenEp.add("$s:$epNum")) continue
+                            val epUrl = watchId(link)?.let { "$mainUrl/watch=$it/" } ?: fixUrl(link)
+                            episodes.add(
+                                newEpisode(epUrl) {
+                                    this.name = "الحلقة $epNum"
+                                    this.season = s
+                                    this.episode = epNum
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
         // Seasons stacked under each other: strictly (season,
         // episode) order — S1 E1..En, then S2, then S3.
         episodes.sortWith(compareBy({ it.season ?: 1 }, { it.episode ?: 0 }))

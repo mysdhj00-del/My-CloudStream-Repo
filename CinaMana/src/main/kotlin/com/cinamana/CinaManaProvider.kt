@@ -27,6 +27,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -57,7 +58,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * CinaMana (cinamana.online — سينمانا شبكتي) provider, v3 DIAGNOSTIC.
+ * CinaMana (cinamana.online — سينمانا شبكتي) provider, v4 BUGFIX.
  *
  * Site (verified live on the phone's browser, 2026-11-29):
  * - WordPress, theme "cinemana". Cloudflare Turnstile blocks every
@@ -82,7 +83,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   attaches the WebView's cookies (plus the site Origin) to every
  *   emitted link and emits ALL captured URLs as separate sources
  *   (cap 8) instead of only the best one.
- * - No subtitle info was seen on the site, so v2 has no subtitle gear.
+ * - v4 (bugfix, playback untouched): detail poster from WP
+ *   featured_media / og:image (the first background-image on the
+ *   page is a shared site image); episodes deduped by
+ *   (season, episode) with season tracked from the active season
+ *   button plus best-effort <script> episode data; home sections
+ *   paginate through the WP REST API (categories + posts); search
+ *   runs through the WP REST API (the ?s= HTML page has no
+ *   next-page link). The 6th home section «استكمل المشاهدة» is
+ *   deliberately NOT added (per-user browser state, not catalog).
+ * - No subtitle info was seen on the site, so v4 has no subtitle gear.
  * - No trailer. No background fill. No other-site code.
  */
 class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
@@ -153,7 +163,43 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
 
     private val bgUrlRegex = Regex("""url\(\s*['"]?([^'")]+)['"]?\s*\)""")
 
-    /** Poster URL from a CSS background-image on the element or a descendant. */
+    /** True for an image URL (query string ignored for the suffix). */
+    private fun isImageUrl(u: String): Boolean {
+        val lower = u.lowercase().substringBefore("?")
+        return lower.contains("uploads") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+            lower.endsWith(".png") || lower.endsWith(".webp")
+    }
+
+    /** File name of a URL (after the last '/', before any '?'). */
+    private fun fileNameOf(u: String): String =
+        u.substringAfterLast("/").substringBefore("?").trim()
+
+    /** Arabic-insensitive compare: collapse alef variants (أ إ آ → ا),
+     * teh-marbuta (ة → ه) and alef-maqsura (ى → ي), drop diacritics. */
+    private fun arabicNorm(s: String): String {
+        var t = s.lowercase()
+        t = t.replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا')
+            .replace('ة', 'ه').replace('ى', 'ي')
+        t = t.replace(Regex("[\\u064B-\\u0652\\u0670]"), "")
+        return t
+    }
+
+    /** Strip HTML tags + entities from a WP rendered title. */
+    private fun stripHtml(s: String): String {
+        var t = s.replace(Regex("<[^>]+>"), " ")
+        t = t.replace("&amp;", "&").replace("&quot;", "\"").replace("&#039;", "'")
+            .replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+        t = t.replace(Regex("&#\\d+;"), "")
+        return norm(t)
+    }
+
+    /**
+     * Poster URL for a card (v4): CSS background-image first, then a
+     * descendant <img> src (or data-src), then data-src /
+     * data-background / data-poster attributes. First usable image
+     * URL wins.
+     */
     private fun backgroundPoster(el: Element): String? {
         val els = ArrayList<Element>()
         els.add(el)
@@ -163,10 +209,20 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             if (style.isBlank()) continue
             val m = bgUrlRegex.find(style) ?: continue
             val u = fixUrlNull(m.groupValues[1].trim()) ?: continue
-            val lower = u.lowercase()
-            if (lower.contains("uploads") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-                lower.endsWith(".png") || lower.endsWith(".webp")
-            ) return u
+            if (isImageUrl(u)) return u
+        }
+        for (e in els) {
+            if (e.tagName() == "img") {
+                val u = fixUrlNull(e.attr("src").trim())
+                    ?: fixUrlNull(e.attr("data-src").trim())
+                if (u != null && isImageUrl(u)) return u
+            }
+        }
+        for (e in els) {
+            for (attr in listOf("data-src", "data-background", "data-poster")) {
+                val u = fixUrlNull(e.attr(attr).trim())
+                if (u != null && isImageUrl(u)) return u
+            }
         }
         return null
     }
@@ -236,9 +292,153 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         return out
     }
 
-    // ---------- home ----------
+    // ---------- home (v4: WP REST pagination) ----------
+
+    /** Keywords (Arabic or Latin) matching a section name to a WP
+     * category name/slug. */
+    private fun sectionCategoryKeywords(section: String): List<String> = when (section) {
+        "أحدث الأفلام" -> listOf("افلام", "movie", "film")
+        "أحدث المسلسلات" -> listOf("مسلسلات", "series", "drama")
+        "اعمال تركية" -> listOf("تركي", "turk")
+        "رعب" -> listOf("رعب", "horror")
+        "Anime 🉐" -> listOf("انمي", "anime")
+        else -> emptyList()
+    }
+
+    private data class WpCategory(val id: Int, val name: String, val slug: String)
+
+    // Categories change rarely; cache them briefly so every home
+    // load does not refetch the list.
+    private var catCacheAt = 0L
+    private var catCache: List<WpCategory>? = null
+
+    private suspend fun wpCategories(): List<WpCategory>? {
+        val now = System.currentTimeMillis()
+        catCache?.let { if (now - catCacheAt < 10 * 60 * 1000L) return it }
+        return runCatching {
+            val res = app.get(
+                "$mainUrl/wp-json/wp/v2/categories?per_page=100",
+                headers = browserHeaders, interceptor = cloudflareKiller
+            )
+            if (res.code != 200) return null
+            val arr = JSONArray(res.text)
+            val out = ArrayList<WpCategory>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optInt("id", 0)
+                if (id == 0) continue
+                out.add(WpCategory(id, o.optString("name"), o.optString("slug")))
+            }
+            catCache = out
+            catCacheAt = now
+            out
+        }.getOrNull()
+    }
+
+    private fun matchCategory(section: String, cats: List<WpCategory>): WpCategory? {
+        val keys = sectionCategoryKeywords(section)
+        if (keys.isEmpty()) return null
+        for (c in cats) {
+            val hay = arabicNorm(c.name + " " + c.slug)
+            if (keys.any { hay.contains(arabicNorm(it)) }) return c
+        }
+        return null
+    }
+
+    // Featured-media URLs already resolved, so a repeated media id
+    // is never refetched.
+    private val mediaUrlCache = HashMap<Int, String?>()
+
+    private suspend fun wpMediaUrl(mid: Int): String? {
+        if (mediaUrlCache.containsKey(mid)) return mediaUrlCache[mid]
+        val u = runCatching {
+            val res = app.get(
+                "$mainUrl/wp-json/wp/v2/media/$mid",
+                headers = browserHeaders, interceptor = cloudflareKiller
+            )
+            if (res.code != 200) null
+            else JSONObject(res.text).optString("source_url").ifBlank { null }
+        }.getOrNull()
+        mediaUrlCache[mid] = u
+        return u
+    }
+
+    /** One card from a WP REST post object. */
+    private suspend fun wpPostCard(post: JSONObject, section: String): SearchResponse? {
+        val rawTitle = stripHtml(post.optJSONObject("title")?.optString("rendered").orEmpty())
+        if (rawTitle.isBlank()) return null
+        val title = cleanTitle(rawTitle)
+        if (title.isBlank()) return null
+        val url = post.optString("link").trim()
+        if (!url.contains("watch=")) return null
+        var poster: String? = null
+        val mediaArr = post.optJSONObject("_embedded")?.optJSONArray("wp:featuredmedia")
+        if (mediaArr != null && mediaArr.length() > 0) {
+            poster = mediaArr.optJSONObject(0)?.optString("source_url")?.ifBlank { null }
+        }
+        if (poster == null) {
+            val mid = post.optInt("featured_media", 0)
+            if (mid != 0) poster = wpMediaUrl(mid)
+        }
+        val year = yearOf(rawTitle) ?: post.optString("date").take(4).toIntOrNull()
+        return when (typeFor(section, rawTitle)) {
+            TvType.Movie -> newMovieSearchResponse(title, url, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
+            }
+            TvType.Anime -> newAnimeSearchResponse(title, url, TvType.Anime) {
+                this.posterUrl = poster
+                this.year = year
+            }
+            else -> newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        }
+    }
+
+    /** One page of a category's posts from the WP REST API.
+     * Returns (cards, hasNext). Null on any failure. */
+    private suspend fun wpCategoryPosts(
+        catId: Int, page: Int, section: String
+    ): Pair<List<SearchResponse>, Boolean>? {
+        return runCatching {
+            val res = app.get(
+                "$mainUrl/wp-json/wp/v2/posts?categories=$catId&per_page=20&page=$page&orderby=date&order=desc&_embed=1",
+                headers = browserHeaders, interceptor = cloudflareKiller
+            )
+            if (res.code != 200) return null
+            val arr = JSONArray(res.text)
+            val items = ArrayList<SearchResponse>()
+            for (i in 0 until arr.length()) {
+                val post = arr.optJSONObject(i) ?: continue
+                runCatching { wpPostCard(post, section) }.getOrNull()?.let { items.add(it) }
+            }
+            val totalPages = runCatching {
+                res.headers["X-WP-TotalPages"]?.toIntOrNull()
+            }.getOrNull()
+            val hasNext = totalPages?.let { page < it } ?: (arr.length() == 20)
+            items to hasNext
+        }.getOrNull()
+    }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        // v4: paginate each section through the WP REST API (the
+        // /main/ HTML has only 12 cards and no "more" link). REST for
+        // ALL pages when a category matches; fall back to the /main/
+        // HTML for page 1 (and empty for page>1) when the category
+        // cannot be matched or the REST call fails.
+        val cats = runCatching { wpCategories() }.getOrNull()
+        val cat = cats?.let { matchCategory(request.name, it) }
+        if (cat != null) {
+            val rest = runCatching { wpCategoryPosts(cat.id, page, request.name) }.getOrNull()
+            if (rest != null) {
+                if (rest.first.isNotEmpty() || page > 1) {
+                    return newHomePageResponse(request.name, rest.first, hasNext = rest.second)
+                }
+                // Empty page 1: fall through to the /main/ HTML below.
+            }
+        }
         if (page > 1) return newHomePageResponse(request.name, emptyList(), hasNext = false)
         val res = runCatching {
             app.get(request.data, headers = browserHeaders, interceptor = cloudflareKiller)
@@ -250,12 +450,74 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         return newHomePageResponse(request.name, items, hasNext = false)
     }
 
-    // ---------- search ----------
+    // ---------- search (v4: WP REST API) ----------
 
     override suspend fun search(query: String, page: Int): SearchResponseList? {
         if (query.isBlank() || page < 1) {
             return emptyList<SearchResponse>().toNewSearchResponseList(false)
         }
+        // v4: the WP REST API (the ?s= HTML page has no next-page
+        // link — only a JS "عرض المزيد" button — so only page 1 was
+        // ever shown). Falls back to the ?s= HTML search when the
+        // REST call fails.
+        val rest = runCatching { wpSearchPosts(query, page) }.getOrNull()
+        if (rest != null) return rest
+        return searchHtml(query, page)
+    }
+
+    /** Dedupe key: normalized title (episode number stripped) +
+     * episode number — the site has many duplicate posts per
+     * episode with different ids. */
+    private fun searchKey(title: String, epNum: Int): String {
+        var t = arabicNorm(title)
+        t = t.replace(Regex("""الحلقة\s*\d{1,4}"""), "")
+            .replace(Regex("""(?i)\bEP\s*\d{1,4}"""), "")
+        t = t.replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim().replace(Regex("\\s+"), " ")
+        return "$t|$epNum"
+    }
+
+    /** Search through the WP REST API. Null on any failure (the
+     * caller falls back to the ?s= HTML search). Retries once after
+     * a short sleep on non-200, like loadLinks does. */
+    private suspend fun wpSearchPosts(query: String, page: Int): SearchResponseList? {
+        val q = URLEncoder.encode(query, "UTF-8")
+        val url = "$mainUrl/wp-json/wp/v2/posts?search=$q&per_page=100&page=$page&_embed=1"
+        var res = runCatching {
+            app.get(url, headers = browserHeaders, interceptor = cloudflareKiller)
+        }.getOrNull()
+        if (res == null || res.code != 200) {
+            Thread.sleep(1200)
+            res = runCatching {
+                app.get(url, headers = browserHeaders, interceptor = cloudflareKiller)
+            }.getOrNull() ?: res
+        }
+        if (res == null || res.code != 200) return null
+        val arr = JSONArray(res.text)
+        val items = ArrayList<SearchResponse>()
+        for (i in 0 until arr.length()) {
+            val post = arr.optJSONObject(i) ?: continue
+            runCatching { wpPostCard(post, "") }.getOrNull()?.let { items.add(it) }
+        }
+        // Dedupe by normalized title + episode number (the same
+        // episode can appear several times with different ids).
+        val seen = HashSet<String>()
+        val fresh = items.filter { card ->
+            val epNum = Regex("""الحلقة\s*(\d{1,4})""").find(card.name)
+                ?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("""(?i)\bEP\s*(\d{1,4})""").find(card.name)
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            seen.add(searchKey(card.name, epNum))
+        }
+        val totalPages = runCatching {
+            res.headers["X-WP-TotalPages"]?.toIntOrNull()
+        }.getOrNull()
+        val hasNext = totalPages?.let { page < it } ?: (arr.length() == 100)
+        return fresh.toNewSearchResponseList(hasNext)
+    }
+
+    /** The ?s= HTML search (v1-v3 behaviour), kept as the fallback
+     * when the REST search fails. */
+    private suspend fun searchHtml(query: String, page: Int): SearchResponseList? {
         val q = URLEncoder.encode(query, "UTF-8")
         val url = if (page <= 1) "$mainUrl/?s=$q" else "$mainUrl/?s=$q&paged=$page"
         val res = runCatching {
@@ -312,6 +574,81 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         }.getOrNull() ?: (null to null)
     }
 
+    /** True when the element (or its parent) is marked as the
+     * active/selected tab or button (class tokens, red-ish style,
+     * or aria-selected/aria-pressed). */
+    private fun isActiveTab(el: Element): Boolean {
+        val clsTokens = (el.attr("class") + " " + (el.parent()?.attr("class") ?: ""))
+            .lowercase().split(Regex("\\s+")).toSet()
+        val style = (el.attr("style") + " " + (el.parent()?.attr("style") ?: "")).lowercase()
+        return "active" in clsTokens || "current" in clsTokens ||
+            "selected" in clsTokens || "act" in clsTokens ||
+            style.contains("red") || style.contains("#e00") || style.contains("#f00") ||
+            el.attr("aria-selected") == "true" || el.attr("aria-pressed") == "true"
+    }
+
+    /** Season of the ACTIVE season button (v4): the episode links
+     * carry no season — the active (red) button is the only season
+     * context. Short own text only, so the long page title (which
+     * also names a season) never matches. Null when no button is
+     * marked active. */
+    private fun activeSeasonButton(doc: Document): Int? {
+        for (el in doc.allElements) {
+            val own = norm(el.ownText())
+            if (own.isBlank() || own.length > 24) continue
+            val s = seasonFromText(own) ?: continue
+            if (isActiveTab(el)) return s
+        }
+        return null
+    }
+
+    /**
+     * Best-effort extraction of (season, episode, watch URL) triples
+     * from script text: a watch=<id> URL whose surrounding text names
+     * a season («موسم N», "season":N, 'season':N) and an episode
+     * («الحلقة N» or EP N). Adds only pairs not already collected
+     * (the site swaps seasons via JS, so other seasons' links may
+     * only exist as script data, never as <a> elements).
+     */
+    private fun parseScriptEpisodes(
+        js: String, episodes: MutableList<Episode>, seenEp: MutableSet<String>
+    ) {
+        val watchRe = Regex("""watch=(\d+)""")
+        val seasonRe = Regex("""(?:الموسم|موسم)\s*(\d{1,2})|["']?season["']?\s*:\s*(\d{1,2})""")
+        // Episode number: «الحلقة N» / «EP N», or the JSON key
+        // "episode":N / episode:N. The nearest marker BEFORE the URL
+        // wins (the first one in a wide window belongs to a previous
+        // episode); a marker after the URL is the fallback.
+        val epRe = Regex("""(?:الحلقة|EP)\s*(\d{1,4})|["']?episode["']?\s*:\s*(\d{1,4})""", RegexOption.IGNORE_CASE)
+        for (m in watchRe.findAll(js)) {
+            val id = m.groupValues[1]
+            val start = maxOf(0, m.range.first - 400)
+            val end = minOf(js.length, m.range.last + 400)
+            val before = js.substring(start, m.range.first)
+            val after = js.substring(m.range.last, end)
+            val season = seasonRe.findAll(before).lastOrNull()?.let {
+                it.groupValues[1].ifBlank { it.groupValues[2] }.toIntOrNull()
+            } ?: seasonRe.find(after)?.let {
+                it.groupValues[1].ifBlank { it.groupValues[2] }.toIntOrNull()
+            } ?: continue
+            val epNum = epRe.findAll(before).lastOrNull()?.let {
+                it.groupValues[1].ifBlank { it.groupValues[2] }.toIntOrNull()
+            } ?: epRe.find(after)?.let {
+                it.groupValues[1].ifBlank { it.groupValues[2] }.toIntOrNull()
+            } ?: continue
+            val key = "$season:$epNum"
+            if (!seenEp.add(key)) continue
+            val epUrl = fixUrl("$mainUrl/watch=$id/")
+            episodes.add(
+                newEpisode(epUrl) {
+                    this.name = "الحلقة $epNum"
+                    this.season = season
+                    this.episode = epNum
+                }
+            )
+        }
+    }
+
     private fun seasonFromText(text: String): Int? {
         Regex("""(?:الموسم|موسم)\s*(\d{1,2})""").find(text)
             ?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
@@ -344,28 +681,36 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         val pageText = doc.text()
         val imdb = Regex("""IMDB\s*([0-9]+(?:\.[0-9]+)?)""").find(pageText)?.groupValues?.get(1)
 
-        // Poster: background-image on the page first, then og:image,
-        // then the WordPress post JSON.
-        var poster: String? = null
-        for (el in doc.select("[style]")) {
-            val style = el.attr("style")
-            if (!style.contains("url(")) continue
-            val m = bgUrlRegex.find(style) ?: continue
-            val u = fixUrlNull(m.groupValues[1].trim()) ?: continue
-            if (u.contains("uploads")) {
-                poster = u
-                break
-            }
-        }
-        if (poster == null) {
-            poster = fixUrlNull(doc.selectFirst("meta[property=\"og:image\"]")?.attr("content"))
-        }
+        // Poster priority (v4): the detail page has NO poster <img>
+        // and the first background-image on the page is a shared/site
+        // image — so (1) WP featured_media, (2) og:image, (3) a
+        // background-image ONLY as a last resort, preferring one whose
+        // filename matches the WP/og poster, else the LAST uploads
+        // background on the page (never the first). When WP or og
+        // gives a poster, no background-image is used at all.
         var plot: String? = null
+        var wpPoster: String? = null
         val id = watchId(url)
         if (id != null) {
-            val (wpPlot, wpPoster) = wpPostInfo(id)
+            val (wpPlot, wpP) = wpPostInfo(id)
             if (plot == null) plot = wpPlot
-            if (poster == null) poster = wpPoster
+            wpPoster = wpP
+        }
+        val ogPoster = fixUrlNull(doc.selectFirst("meta[property=\"og:image\"]")?.attr("content"))
+        var poster: String? = wpPoster ?: ogPoster
+        if (poster == null) {
+            val targetNames = listOfNotNull(wpPoster, ogPoster)
+                .map { fileNameOf(it) }.filter { it.isNotBlank() }.toSet()
+            val bgUploads = ArrayList<String>()
+            for (el in doc.select("[style]")) {
+                val style = el.attr("style")
+                if (!style.contains("url(")) continue
+                val m = bgUrlRegex.find(style) ?: continue
+                val u = fixUrlNull(m.groupValues[1].trim()) ?: continue
+                if (u.contains("uploads")) bgUploads.add(u)
+            }
+            poster = bgUploads.firstOrNull { fileNameOf(it) in targetNames }
+                ?: bgUploads.lastOrNull()
         }
         val fullPlot = if (imdb != null) {
             if (plot != null) "IMDB $imdb — $plot" else "IMDB $imdb"
@@ -377,10 +722,17 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         // document order using each element's OWN text for the section
         // boundaries (ancestor text would match too early), stop at the
         // «مقترحات لك» recommendations (other series' episodes).
+        // v4: dedup by (season, episode) — S1E1, S2E1, S3E1 are
+        // different episodes (v3 dropped all but the first by number
+        // alone). The season is tracked while walking: the initial
+        // season is the ACTIVE season button (episode links carry no
+        // season), and a season label updates it before the following
+        // episode links. Episode numbers are «الحلقة N» or «EP N».
         val episodes = ArrayList<Episode>()
-        val seenEp = HashSet<Int>()
+        val seenEp = HashSet<String>()
         var inEpSection = false
-        var season = seasonFromText(rawTitle) ?: 1
+        val activeSeason = activeSeasonButton(doc)
+        var season = activeSeason ?: seasonFromText(rawTitle) ?: 1
         for (el in doc.allElements) {
             val own = norm(el.ownText())
             if (!inEpSection) {
@@ -394,14 +746,28 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             if (el.tagName() == "h2" && own.isNotBlank() &&
                 !own.contains("الحلقات") && !own.contains("الحلقة")
             ) break
+            // Season tracking: a season button/label updates the
+            // current season before the following episode links.
+            // Only an ACTIVE-marked label updates it when an active
+            // button was detected (the buttons are listed 1..3, so
+            // taking the last one would wrongly force season 3);
+            // with no active button anywhere, the last label wins.
+            if (own.isNotBlank() && own.length <= 24) {
+                seasonFromText(own)?.let { s ->
+                    if (isActiveTab(el) || activeSeason == null) season = s
+                }
+            }
             if (el.tagName() != "a") continue
             val href = el.attr("href")
             if (!href.contains("watch=")) continue
-            val epNum = Regex("""الحلقة\s*(\d{1,4})""").find(norm(el.text()))
-                ?.groupValues?.get(1)?.toIntOrNull() ?: continue
-            // Dedup by episode number — the same episode can appear
-            // twice with different ids; keep the FIRST id.
-            if (!seenEp.add(epNum)) continue
+            val linkText = norm(el.text())
+            val epNum = Regex("""الحلقة\s*(\d{1,4})""").find(linkText)
+                ?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("""(?i)\bEP\s*(\d{1,4})""").find(linkText)
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            // Dedup by (season, episode) — the same episode can appear
+            // twice with different ids; keep the FIRST id per pair.
+            if (!seenEp.add("$season:$epNum")) continue
             val epUrl = fixUrl(href)
             episodes.add(
                 newEpisode(epUrl) {
@@ -410,6 +776,14 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
                     this.episode = epNum
                 }
             )
+        }
+        // Best-effort: other seasons' links may only exist as script
+        // data (the site swaps the list via JS). Never breaks the
+        // <a> parsing above.
+        for (script in doc.select("script")) {
+            val js = script.data().ifBlank { script.html() }
+            if (js.isBlank()) continue
+            runCatching { parseScriptEpisodes(js, episodes, seenEp) }
         }
         episodes.sortWith(compareBy({ it.season ?: 1 }, { it.episode ?: 0 }))
 

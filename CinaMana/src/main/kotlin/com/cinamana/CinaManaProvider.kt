@@ -61,8 +61,24 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * CinaMana (cinamana.online — سينمانا شبكتي) provider, v5 HOME PAGINATION.
+ * CinaMana (cinamana.online — سينمانا شبكتي) provider, v8 SUBTITLE GEAR.
  *
+ * - v8 (subtitle gear, user order 2026-11-30 «أضف ترس الترجمة»):
+ *   settings gear with three subtitle modes — «العربية» / «الإنجليزية» /
+ *   «العربية + الإنجليزية» (default dual), stored in SharedPreferences
+ *   "cinamana_prefs". loadLinks emits subtitles FIRST (best-effort,
+ *   never blocks video): title (+year) -> IMDb suggest (key-free) ->
+ *   OpenSubtitles v3 Strem endpoint (series tt:S:E / movie tt) ->
+ *   best AR + EN files (sync-first ranking). Dual mode merges the
+ *   ready AR + EN via the relay GET /relay/mergesubs (checked for a
+ *   real WEBVTT answer); if the relay fails, a LOCAL merge (fetch
+ *   both files, merge cues, POST the VTT to /relay/store) is the
+ *   fallback; if neither merge works, the AR and EN singles are
+ *   emitted separately. No machine translation (ready tracks only).
+ *   Subtitles are global per loadLinks, not per source. The
+ *   loadLinks data packs url + title + season + episode (Goojara
+ *   subData pattern) so emitSubs knows the title without a refetch.
+ * - v7 (one poster per series): the listing/search pages list
  * Site (verified live on the phone's browser, 2026-11-29):
  * - WordPress, theme "cinemana". Cloudflare Turnstile blocks every
  *   non-browser client, so EVERY fetch goes through CloudflareKiller.
@@ -123,7 +139,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   API (the ?s= HTML page has no next-page link). The 6th home
  *   section «استكمل المشاهدة» is deliberately NOT added
  *   (per-user browser state, not catalog).
- * - No subtitle info was seen on the site, so v4 has no subtitle gear.
+ * - No subtitle info was seen on the site, so the gear looks
+ *   subtitles up on OpenSubtitles by title (v8) instead of
+ *   reading them from the site.
  * - No trailer. No background fill. No other-site code.
  */
 class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
@@ -868,7 +886,8 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
      * only exist as script data, never as <a> elements).
      */
     private fun parseScriptEpisodes(
-        js: String, episodes: MutableList<Episode>, seenEp: MutableSet<String>
+        js: String, episodes: MutableList<Episode>, seenEp: MutableSet<String>,
+        seriesTitle: String
     ) {
         val watchRe = Regex("""watch=(\d+)""")
         val seasonRe = Regex("""(?:الموسم|موسم)\s*(\d{1,2})|["']?season["']?\s*:\s*(\d{1,2})""")
@@ -897,7 +916,7 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             if (!seenEp.add(key)) continue
             val epUrl = fixUrl("$mainUrl/watch=$id/")
             episodes.add(
-                newEpisode(epUrl) {
+                newEpisode(subData(epUrl, seriesTitle, season, epNum)) {
                     this.name = "الحلقة $epNum"
                     this.season = season
                     this.episode = epNum
@@ -921,7 +940,8 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
      * every other attribute. Never breaks the <a> parsing.
      */
     private fun parseSeasonButtonData(
-        doc: Document, episodes: MutableList<Episode>, seenEp: MutableSet<String>
+        doc: Document, episodes: MutableList<Episode>, seenEp: MutableSet<String>,
+        seriesTitle: String
     ) {
         val watchRe = Regex("""watch=(\d+)""")
         val epRe = Regex("""(?:الحلقة|EP)\s*(\d{1,4})|["']?episode["']?\s*:\s*(\d{1,4})""", RegexOption.IGNORE_CASE)
@@ -971,7 +991,7 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
                     if (!seenEp.add(key)) continue
                     val epUrl = fixUrl("$mainUrl/watch=$id/")
                     episodes.add(
-                        newEpisode(epUrl) {
+                        newEpisode(subData(epUrl, seriesTitle, season, epNum)) {
                             this.name = "الحلقة $epNum"
                             this.season = season
                             this.episode = epNum
@@ -1009,6 +1029,10 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         if (title.isBlank()) throw ErrorLoadingException("CinaMana: no title")
         val year = yearOf(rawTitle)
         val isAnime = rawTitle.contains("انمي")
+        // Title packed into the loadLinks data for the subtitle gear
+        // (v8): the clean series name (season/episode markers
+        // stripped) for episodes, the title itself for movies.
+        val subTitle = seriesNameFromTitle(rawTitle) ?: title
 
         // Rating from the page text (the «القصة» card carries «IMDB X.Y»).
         val pageText = doc.text()
@@ -1103,7 +1127,7 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             if (!seenEp.add("$season:$epNum")) continue
             val epUrl = fixUrl(href)
             episodes.add(
-                newEpisode(epUrl) {
+                newEpisode(subData(epUrl, subTitle, season, epNum)) {
                     this.name = "الحلقة $epNum"
                     this.season = season
                     this.episode = epNum
@@ -1116,13 +1140,13 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         for (script in doc.select("script")) {
             val js = script.data().ifBlank { script.html() }
             if (js.isBlank()) continue
-            runCatching { parseScriptEpisodes(js, episodes, seenEp) }
+            runCatching { parseScriptEpisodes(js, episodes, seenEp, subTitle) }
         }
         // Best-effort (v5): season buttons may carry the other
         // seasons' episode data in their attributes or a nearby
         // container (data-season, season-N id/class, onclick,
         // data-episodes JSON, hidden per-season list).
-        runCatching { parseSeasonButtonData(doc, episodes, seenEp) }
+        runCatching { parseSeasonButtonData(doc, episodes, seenEp, subTitle) }
         // Best-effort (v7): if only ONE season was found, ask the WP
         // REST API for more episodes of this series — the site's
         // search index holds episode posts the watch page does not
@@ -1159,7 +1183,7 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
                             if (!seenEp.add("$s:$epNum")) continue
                             val epUrl = watchId(link)?.let { "$mainUrl/watch=$it/" } ?: fixUrl(link)
                             episodes.add(
-                                newEpisode(epUrl) {
+                                newEpisode(subData(epUrl, subTitle, s, epNum)) {
                                     this.name = "الحلقة $epNum"
                                     this.season = s
                                     this.episode = epNum
@@ -1188,12 +1212,410 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             newMovieLoadResponse(
                 title, url,
                 if (isAnime) TvType.Anime else TvType.Movie,
-                url
+                subData(url, title, null, null)
             ) {
                 this.posterUrl = poster
                 this.plot = fullPlot
                 this.year = year
             }
+        }
+    }
+
+    // ---------- subtitle gear (3 modes, v8) ----------
+    // Pattern: Goojara's emitSubs (IMDb suggest -> OpenSubtitles v3
+    // Strem endpoint -> sync-first ranking) + the MovieBoxIN dual
+    // flow (relay /relay/mergesubs first, local merge + /relay/store
+    // fallback, singles when neither merge works) + AnimeSubs'
+    // local VTT parse/merge helpers. Ready tracks only — NO machine
+    // translation in v8. Best-effort: emitSubs never throws and
+    // loadLinks calls it inside runCatching, so subtitles can never
+    // block video.
+
+    private val relayBase = "https://anime-subs-relay.mysdhj00-del.deno.net"
+
+    /** Subtitle lookups go through the app's HTTP client (app.get),
+     * the robust path on the phone (Goojara v19 lesson). Returns
+     * null on any failure. */
+    private suspend fun httpGetText(url: String): String? {
+        return runCatching {
+            app.get(url, headers = browserHeaders).text.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    /** Packs url + title + season/episode into the loadLinks data
+     * string (Goojara subData pattern) so emitSubs knows the title
+     * without refetching the watch page. */
+    private fun subData(url: String, title: String, season: Int?, ep: Int?): String {
+        val enc = URLEncoder.encode(title, "UTF-8")
+        return url + "|||" + enc + "|||" + (season?.toString() ?: "") + "|||" +
+            (ep?.toString() ?: "")
+    }
+
+    private data class SubPack(
+        val url: String,
+        val title: String,
+        val season: Int?,
+        val ep: Int?
+    )
+
+    private fun parseSubData(data: String): SubPack {
+        val parts = data.split("|||")
+        if (parts.size < 2) return SubPack(data, "", null, null)
+        val real = parts.getOrNull(0) ?: data
+        val title = parts.getOrNull(1)?.let {
+            runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault("")
+        }.orEmpty()
+        val season = parts.getOrNull(2)?.toIntOrNull()
+        val ep = parts.getOrNull(3)?.toIntOrNull()
+        return SubPack(real, title, season, ep)
+    }
+
+    /** Latin title candidates for the IMDb suggest lookup: strips
+     * Arabic script and site words, drops a trailing year, and
+     * adds a variant with a trailing 1-2 digit number stripped
+     * (an episode number left behind by the title). Arabic-only
+     * titles yield no candidates — no subtitles for them. */
+    private fun latinTitleCandidates(title: String): List<String> {
+        var t = title.replace(Regex("""[\u0600-\u06FF]+"""), " ")
+        t = t.replace(Regex("""(?i)\b(mtarjm|mudblj|online|web-dl|bluray|hd|hdts|hdcam|webdl)\b"""), " ")
+        t = t.replace(Regex("""[^A-Za-z0-9 :'\-!.,]+"""), " ")
+        t = t.replace(Regex("""\s+"""), " ").trim()
+        t = t.replace(Regex("""\s+(19|20)\d\d\s*$"""), "").trim()
+        if (t.isBlank()) return emptyList()
+        val out = mutableListOf(t)
+        Regex("""\s+\d{1,2}$""").find(t)?.let {
+            val stripped = t.substring(0, it.range.first).trim()
+            if (stripped.isNotBlank()) out += stripped
+        }
+        return out
+    }
+
+    /** IMDb id via the key-free suggest endpoint, filtered by kind
+     * (TV series vs feature) and year; falls back to the other
+     * kind when nothing matches. */
+    private suspend fun resolveImdbId(latinTitle: String, year: Int?, wantSeries: Boolean): String? {
+        val bucket = latinTitle.firstOrNull()?.lowercaseChar() ?: return null
+        val q = URLEncoder.encode(latinTitle, "UTF-8")
+        val json = httpGetText(
+            "https://v2.sg.media-imdb.com/suggestion/$bucket/$q.json"
+        ) ?: return null
+        val arr = runCatching {
+            JSONObject(json).optJSONArray("d")
+        }.getOrNull() ?: return null
+        val want = if (wantSeries) "TV series" else "feature"
+        val other = if (wantSeries) "feature" else "TV series"
+        var fallback: String? = null
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id")
+            if (id.isBlank()) continue
+            val kind = o.optString("q")
+            if (fallback == null && kind == other) fallback = id
+            if (kind != want) continue
+            if (year != null && o.has("y") && o.optInt("y") != year) continue
+            return id
+        }
+        return fallback
+    }
+
+    /** Best OpenSubtitles file for one language, sync-first ranking. */
+    private fun bestSubFor(arr: JSONArray, lang: String): String? {
+        return rankedSubsFor(arr, lang).firstOrNull()
+    }
+
+    /** All OpenSubtitles files for one language, best score first. */
+    private fun rankedSubsFor(arr: JSONArray, lang: String): List<String> {
+        val scored = ArrayList<Pair<Int, String>>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optString("lang") != lang) continue
+            val u = o.optString("url")
+            if (u.isBlank()) continue
+            var score = 0
+            if (o.optInt("fpsMilli", 0) == 23976) score += 3
+            val fmt = o.optString("releaseFormat")
+            if (fmt == "BluRay" || fmt == "WEB") score += 2
+            if (o.optString("SubEncoding") == "UTF-8") score += 1
+            scored.add(score to u)
+        }
+        return scored.sortedByDescending { it.first }.map { it.second }
+    }
+
+    // ---------- subtitle content: parse / merge / store ----------
+    // Local VTT helpers, adapted from AnimeSubs (same overlap-merge:
+    // the Arabic cues overlapping each English cue are printed above
+    // it, leftover Arabic cues appended, whole file re-sorted).
+
+    class SubCue(
+        val startMs: Long,
+        val endMs: Long,
+        val start: String,
+        val end: String,
+        val text: String
+    )
+
+    private fun subTsToMs(t: String): Long {
+        val clean = t.trim().replace(',', '.')
+        val parts = clean.split(":")
+        val secParts = parts.last().split(".")
+        val secs = secParts[0].toLongOrNull() ?: 0L
+        val ms = (secParts.getOrNull(1) ?: "0").padEnd(3, '0').take(3).toLongOrNull() ?: 0L
+        var total = secs * 1000 + ms
+        if (parts.size == 3) total += parts[0].toLongOrNull()?.times(3600000) ?: 0L
+        if (parts.size >= 2) total += parts[parts.size - 2].toLongOrNull()?.times(60000) ?: 0L
+        return total
+    }
+
+    private fun subFmtMs(ms: Long): String {
+        val h = ms / 3600000
+        val m = (ms % 3600000) / 60000
+        val s = (ms % 60000) / 1000
+        val r = ms % 1000
+        return "%02d:%02d:%02d.%03d".format(h, m, s, r)
+    }
+
+    private fun parseSubCues(text: String): List<SubCue> {
+        val norm = text.replace("\r\n", "\n").replace('\r', '\n')
+        val tsRe = Regex("""(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})""")
+        val out = ArrayList<SubCue>()
+        for (block in norm.split(Regex("""\n\s*\n"""))) {
+            val lines = block.lines().filter { it.isNotBlank() }
+            if (lines.isEmpty()) continue
+            if (lines[0].startsWith("WEBVTT", ignoreCase = true)) continue
+            if (lines[0].startsWith("NOTE") || lines[0].startsWith("STYLE") || lines[0].startsWith("REGION")) continue
+            val tsIdx = lines.indexOfFirst { tsRe.containsMatchIn(it) }
+            if (tsIdx < 0) continue
+            val m = tsRe.find(lines[tsIdx]) ?: continue
+            val body = cleanSubText(lines.drop(tsIdx + 1).joinToString("\n"))
+            if (body.isEmpty()) continue
+            val sMs = subTsToMs(m.groupValues[1])
+            val eMs = subTsToMs(m.groupValues[2])
+            out.add(SubCue(sMs, eMs, subFmtMs(sMs), subFmtMs(eMs), body))
+        }
+        return out
+    }
+
+    private fun buildSubVTT(cues: List<SubCue>, texts: List<String>? = null): String {
+        val sb = StringBuilder("WEBVTT\n\n")
+        for ((i, c) in cues.withIndex()) {
+            sb.append(c.start).append(" --> ").append(c.end).append("\n")
+            sb.append(texts?.getOrNull(i) ?: c.text).append("\n\n")
+        }
+        return sb.toString()
+    }
+
+    private fun mergeSubVTT(engText: String, araText: String): String {
+        val eng = parseSubCues(engText)
+        val ara = parseSubCues(araText)
+        val used = HashSet<Int>()
+        val merged = ArrayList<SubCue>()
+        for (e in eng) {
+            val parts = ArrayList<String>()
+            for ((i, a) in ara.withIndex()) {
+                if (i in used) continue
+                if (a.startMs < e.endMs && a.endMs > e.startMs) {
+                    used.add(i)
+                    parts.add(a.text)
+                }
+            }
+            val text = if (parts.isEmpty()) e.text else parts.joinToString(" ") + "\n" + e.text
+            merged.add(SubCue(e.startMs, e.endMs, e.start, e.end, text))
+        }
+        for ((i, a) in ara.withIndex()) {
+            if (i !in used) merged.add(a)
+        }
+        merged.sortBy { it.startMs }
+        return buildSubVTT(merged)
+    }
+
+    private val win1252Special = mapOf(
+        '€' to 0x80, '‚' to 0x82, 'ƒ' to 0x83, '„' to 0x84, '…' to 0x85, '†' to 0x86, '‡' to 0x87,
+        'ˆ' to 0x88, '‰' to 0x89, 'Š' to 0x8A, '‹' to 0x8B, 'Œ' to 0x8C, 'Ž' to 0x8E,
+        '‘' to 0x91, '’' to 0x92, '“' to 0x93, '”' to 0x94, '•' to 0x95, '–' to 0x96, '—' to 0x97,
+        '˜' to 0x98, '™' to 0x99, 'š' to 0x9A, '›' to 0x9B, 'œ' to 0x9C, 'ž' to 0x9E, 'Ÿ' to 0x9F
+    )
+
+    private fun fixSubEncoding(str: String): String {
+        val out = StringBuilder()
+        var run = StringBuilder()
+        fun flush() {
+            if (run.isEmpty()) return
+            val text = run.toString()
+            run = StringBuilder()
+            try {
+                val bytes = ByteArray(text.length)
+                for ((i, c) in text.withIndex()) {
+                    val code = c.code
+                    bytes[i] = when {
+                        code < 0x100 -> code.toByte()
+                        win1252Special.containsKey(c) -> win1252Special.getValue(c).toByte()
+                        else -> { out.append(text); return }
+                    }
+                }
+                val fixed = String(bytes, Charsets.UTF_8)
+                if (fixed.contains('\uFFFD')) out.append(text)
+                else if (fixed.any { it in '\u0600'..'\u06FF' }) out.append(fixed)
+                else out.append(text)
+            } catch (e: Exception) {
+                out.append(text)
+            }
+        }
+        for (c in str) {
+            if (c.code < 0x100 || win1252Special.containsKey(c)) run.append(c)
+            else { flush(); out.append(c) }
+        }
+        flush()
+        return out.toString()
+    }
+
+    private fun cleanSubText(t: String): String {
+        return fixSubEncoding(
+            t.replace(Regex("""\{[^}]*\}"""), "")
+                .replace("\\N", " ")
+                .replace("\\n", " ")
+                .replace(Regex("<[^>]+>"), "")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&apos;", "'")
+        ).trim()
+    }
+
+    /** Fetches a subtitle file; returns its text only when it parses
+     * into real cues. Plain app.get first, CloudflareKiller retry
+     * second (the files live on public CDNs — the killer is only a
+     * safety net). */
+    private suspend fun fetchSubText(url: String): String {
+        for (useKiller in listOf(false, true)) {
+            try {
+                val text = if (useKiller)
+                    app.get(url, headers = browserHeaders, interceptor = cloudflareKiller).text
+                else app.get(url, headers = browserHeaders).text
+                if (text.isNotBlank() && parseSubCues(text).isNotEmpty()) return text
+            } catch (e: Exception) {
+            }
+        }
+        return ""
+    }
+
+    /** Hosts a finished VTT on the relay and returns its https URL. */
+    private suspend fun storeSub(vtt: String): String? {
+        return try {
+            val res = app.post("$relayBase/relay/store", data = mapOf("vtt" to vtt))
+            val url = JSONObject(res.text).optString("url")
+            url.ifEmpty { null }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Local merge fallback (MovieBoxIN mbEmitUnion rung 2): fetch
+     * both tracks, merge cues on-device, host the merged VTT on the
+     * relay. Returns the stored https URL, or null when any step
+     * fails. */
+    private suspend fun mergeAndStoreLocal(araUrl: String, engUrl: String): String? {
+        return runCatching {
+            val araText = fetchSubText(araUrl)
+            if (araText.isBlank()) return null
+            val engText = fetchSubText(engUrl)
+            if (engText.isBlank()) return null
+            val merged = mergeSubVTT(engText, araText)
+            if (parseSubCues(merged).isEmpty()) return null
+            storeSub(merged)
+        }.getOrNull()
+    }
+
+    /** Emits subtitles for one title, gated by the gear mode. Never
+     * throws — every failure returns a short marker instead. The
+     * dual option is ONE combined track: the relay merges the ready
+     * AR + best EN (the merge URL is checked for a real WEBVTT
+     * answer first); if the relay fails, the local merge is tried;
+     * if neither merge works, the AR and EN singles are emitted
+     * separately rather than nothing. */
+    private suspend fun emitSubs(
+        title: String,
+        season: Int?,
+        ep: Int?,
+        subtitleCallback: (SubtitleFile) -> Unit
+    ): String {
+        return try {
+            val mode = CinaManaSubs.mode
+            val year = yearOf(title)
+            val wantSeries = season != null && ep != null
+            var tt: String? = null
+            for (candidate in latinTitleCandidates(title)) {
+                tt = resolveImdbId(candidate, year, wantSeries)
+                if (!tt.isNullOrBlank()) break
+            }
+            if (tt.isNullOrBlank()) return "sub:no-tt"
+            val osUrl = if (wantSeries)
+                "https://opensubtitles-v3.strem.io/subtitles/series/$tt:$season:$ep.json"
+            else
+                "https://opensubtitles-v3.strem.io/subtitles/movie/$tt.json"
+            val json = httpGetText(osUrl) ?: return "sub:no-os"
+            val arr = runCatching {
+                JSONObject(json).optJSONArray("subtitles")
+            }.getOrNull() ?: return "sub:no-match"
+            val ara = bestSubFor(arr, "ara")
+            val eng = bestSubFor(arr, "eng")
+            when (mode) {
+                "ar" -> {
+                    if (ara != null) {
+                        subtitleCallback(SubtitleFile("العربية", ara))
+                        "sub:ar"
+                    } else "sub:no-match"
+                }
+                "en" -> {
+                    if (eng != null) {
+                        subtitleCallback(SubtitleFile("English", eng))
+                        "sub:en"
+                    } else "sub:no-match"
+                }
+                else -> {
+                    if (ara != null && eng != null) {
+                        // (1) Relay merge first — checked for a real
+                        // WEBVTT answer before it is emitted.
+                        val mergeUrl = StringBuilder("$relayBase/relay/mergesubs?eng=")
+                            .append(URLEncoder.encode(eng, "UTF-8"))
+                            .append("&ara=")
+                            .append(URLEncoder.encode(ara, "UTF-8"))
+                            .toString()
+                        val mergeOk = runCatching {
+                            val r = app.get(mergeUrl, headers = browserHeaders)
+                            r.code in 200..299 && r.text.contains("WEBVTT")
+                        }.getOrDefault(false)
+                        // The Arabic single is emitted alongside the
+                        // dual (Goojara v20), so the menu also offers
+                        // Arabic alone.
+                        subtitleCallback(SubtitleFile("العربية", ara))
+                        if (mergeOk) {
+                            subtitleCallback(SubtitleFile("العربية + الإنجليزية", mergeUrl))
+                            "sub:dual"
+                        } else {
+                            // (2) Local merge fallback for the same pair.
+                            val stored = mergeAndStoreLocal(ara, eng)
+                            if (stored != null) {
+                                subtitleCallback(SubtitleFile("العربية + الإنجليزية", stored))
+                                "sub:dual-local"
+                            } else {
+                                // Neither merge worked — singles only.
+                                subtitleCallback(SubtitleFile("English", eng))
+                                "sub:dual-fail"
+                            }
+                        }
+                    } else if (ara != null) {
+                        subtitleCallback(SubtitleFile("العربية", ara))
+                        "sub:ar-only"
+                    } else if (eng != null) {
+                        subtitleCallback(SubtitleFile("English", eng))
+                        "sub:en-only"
+                    } else "sub:no-match"
+                }
+            }
+        } catch (e: Exception) {
+            "sub:err"
         }
     }
 
@@ -1817,9 +2239,18 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        // v8: unpack the loadLinks data (url + title + season +
+        // episode, packed by load()) and emit subtitles FIRST —
+        // best-effort, never blocks video: a subtitle failure only
+        // means no subtitles, the video flow below still runs.
+        val sub = parseSubData(data)
+        val url = sub.url
+        if (sub.title.isNotBlank()) {
+            runCatching { emitSubs(sub.title, sub.season, sub.ep, subtitleCallback) }
+        }
         // Phase A — WebView sniff (primary): let the page's JS run and
         // intercept the live traffic + read the live DOM.
-        val sniff = sniffWatchPage(data)
+        val sniff = sniffWatchPage(url)
         val allMedia = LinkedHashSet<String>()
         allMedia += sniff.found
         var best = pickBest(allMedia)
@@ -1830,7 +2261,7 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         // Phase B — static fallback (only when the WebView found
         // nothing): the v1 patterns plus config keys and Base64 blobs.
         if (best == null) {
-            val (code, html) = fetchWatchHtml(data)
+            val (code, html) = fetchWatchHtml(url)
             fetchCode = code
             if (html != null) {
                 val st = staticScan(html)
@@ -1840,10 +2271,10 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
                 // was found yet and the page gave us an endpoint +
                 // nonce + post id).
                 if (best == null && st.ajaxUrl != null && st.nonce != null) {
-                    val postId = st.dataPostId ?: watchId(data)
+                    val postId = st.dataPostId ?: watchId(url)
                     if (postId != null) {
                         val (ajaxCode, ajaxBody) = tryAdminAjax(
-                            st.ajaxUrl, postId, st.nonceField ?: "nonce", st.nonce, data, sniff.cookies
+                            st.ajaxUrl, postId, st.nonceField ?: "nonce", st.nonce, url, sniff.cookies
                         )
                         ajaxStatus = "get_video:$ajaxCode"
                         if (ajaxCode in 200..299 && ajaxBody != null) {
@@ -1895,7 +2326,7 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             val type = if (lower.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             callback(
                 newExtractorLink("CinaMana", uniqueSourceName(u, usedNames), u, type) {
-                    this.referer = data
+                    this.referer = url
                     this.headers = videoHeaders
                     this.quality = qualityOf(u)
                 }
@@ -1905,7 +2336,7 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         // Embed URL: resolve through the stock extractors (only when
         // no direct media was emitted).
         if (emittedSources == 0 && embedUrl != null) {
-            runCatching { loadExtractor(embedUrl, data, subtitleCallback, callback) }
+            runCatching { loadExtractor(embedUrl, url, subtitleCallback, callback) }
         }
         // DEBUG lines (always emitted, unroutable — never a playable clip).
         val firstDom = best?.let { hostOf(it) } ?: "none"

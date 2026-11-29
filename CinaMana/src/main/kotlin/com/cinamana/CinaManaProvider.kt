@@ -31,9 +31,33 @@ import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import android.app.Activity
+import android.app.Dialog
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.view.Gravity
+import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
+import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import com.lagradost.cloudstream3.CloudStreamApp
+import com.lagradost.cloudstream3.utils.loadExtractor
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * CinaMana (cinamana.online — سينمانا شبكتي) provider, v1 DIAGNOSTIC.
+ * CinaMana (cinamana.online — سينمانا شبكتي) provider, v2 DIAGNOSTIC.
  *
  * Site (verified live on the phone's browser, 2026-11-29):
  * - WordPress, theme "cinemana". Cloudflare Turnstile blocks every
@@ -44,14 +68,18 @@ import java.net.URLEncoder
  * - Search is ?s=<query>. Watch pages are watch=<id>/.
  * - The player is Vidstack, native in the page, autoplay, no server
  *   list at all. The video URL is handed to the player at runtime and
- *   is not in the post JSON or the rendered text — v1 tests whether it
- *   is in the page HTML (player element src, direct playlists/files,
- *   JS file/src assignments, source/video tags) and reports what it
- *   found in a DEBUG line on every watch page.
- * - No subtitle info was seen on the site, so v1 has no subtitle gear.
+ *   is not in the post JSON or the rendered text — v1 proved static
+ *   HTML scraping finds 0 candidates on the phone (cand=0).
+ * - v2 lets the page's JavaScript run in a WebView (same pattern as
+ *   TurkMood's warm-up sniff: invisible 1x1 WebView on the UI thread)
+ *   and intercepts the live traffic (shouldInterceptRequest) plus a
+ *   fetch/XHR hook and a live DOM read, so the runtime-built video
+ *   URL is captured. Static HTML + a single admin-ajax POST remain as
+ *   fallback. Two DEBUG lines report what each stage found.
+ * - No subtitle info was seen on the site, so v2 has no subtitle gear.
  * - No trailer. No background fill. No other-site code.
  */
-class CinaManaProvider : MainAPI() {
+class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
     override var mainUrl = "https://cinamana.online"
     override var name = "CinaMana"
     override var lang = "ar"
@@ -402,7 +430,7 @@ class CinaManaProvider : MainAPI() {
         }
     }
 
-    // ---------- playback (DIAGNOSTIC v1) ----------
+    // ---------- playback (DIAGNOSTIC v2) ----------
 
     private fun qualityOf(u: String): Int {
         val m = Regex("""(2160|1080|720|480|360|240|144)""").find(u)
@@ -423,53 +451,426 @@ class CinaManaProvider : MainAPI() {
         }.getOrDefault("direct")
     }
 
-    override suspend fun loadLinks(
-        data: String,
-        isCasting: Boolean,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        var fetchCode = "err"
-        var html: String? = null
-        var res = runCatching {
-            app.get(data, headers = browserHeaders, referer = "$mainUrl/main/", interceptor = cloudflareKiller)
-        }.getOrNull()
-        if (res == null || res.code != 200) {
-            Thread.sleep(1200)
-            res = runCatching {
-                app.get(data, headers = browserHeaders, referer = "$mainUrl/main/", interceptor = cloudflareKiller)
-            }.getOrNull() ?: res
-        }
-        if (res != null) {
-            fetchCode = res.code.toString()
-            if (res.code == 200) html = res.text
-        }
+    private val mediaRegex =
+        Regex("""(https?://[^\s"'<>\\]+\.(?:m3u8|mp4|webm|mov)[^\s"'<>\\]*)""", RegexOption.IGNORE_CASE)
 
+    /** Best playable URL: master .m3u8 first, then any .m3u8, then .mp4. */
+    private fun pickBest(urls: Collection<String>): String? {
+        val clean = urls.mapNotNull { fixUrlNull(it.trim()) }
+            .filter { it.startsWith("http") }.distinct()
+        if (clean.isEmpty()) return null
+        clean.firstOrNull { it.contains("master", ignoreCase = true) && it.contains(".m3u8") }?.let { return it }
+        clean.firstOrNull { it.contains(".m3u8") }?.let { return it }
+        clean.firstOrNull { it.contains(".mp4") }?.let { return it }
+        return clean.firstOrNull()
+    }
+
+    /** One WebView sniff run over a watch page. */
+    private data class SniffResult(
+        val found: Set<String>,
+        val intercepted: Set<String>,
+        val ajaxHits: Set<String>,
+        val domFound: String?,
+        val domIframes: Set<String>,
+        val webviewCode: String,
+        val cookies: String?,
+        val cfClearance: Boolean
+    )
+
+    /**
+     * fetch/XHR hook, injected at onPageFinished (and re-injected before
+     * every DOM read). Clones every response and reports bodies that
+     * carry a playlist or video file through the Android bridge. The
+     * network interception below already catches direct .m3u8/.mp4
+     * requests; this hook is for JSON bodies (admin-ajax / wp-json)
+     * whose response text carries the stream URL.
+     */
+    private val hookJs = """
+        (function(){function rep(u,t){try{if(t&&(t.indexOf('.m3u8')>=0||t.indexOf('.mp4')>=0)){Android.onFetch(String(u||''),String(t).slice(0,200000));}}catch(e){}}try{var of=window.fetch;window.fetch=function(){var a=arguments;var u=a[0];var s=(typeof u==='string')?u:(u&&u.url?u.url:'');return of.apply(this,a).then(function(r){try{r.clone().text().then(function(t){rep(s,t);}).catch(function(){});}catch(e){}return r;});};}catch(e){}try{var ox=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){this._u=u;return ox.apply(this,arguments);};var os=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.send=function(){var self=this;try{this.addEventListener('load',function(){try{rep(self._u,self.responseText);}catch(e){}});}catch(e){}return os.apply(this,arguments);};}catch(e){}})();
+    """.trimIndent()
+
+    /**
+     * Live DOM probe, run after onPageFinished + 3s (and once more a
+     * few seconds later when nothing was found yet). Reads the Vidstack
+     * player element, every <video>/<source>, iframes, the player's
+     * shadow-DOM video, and window keys that look video-related.
+     * Returns a JSON string.
+     */
+    private val domProbeJs = """
+        (function(){var o={mp:null,vs:[],srcs:[],ifr:[],keys:[]};try{var m=document.querySelector('media-player');if(m){o.mp=m.getAttribute('src')||m.getAttribute('data-src')||'';}}catch(e){}try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){o.vs.push(vs[i].currentSrc||vs[i].src||'');}}catch(e){}try{var ss=document.querySelectorAll('source');for(var i=0;i<ss.length;i++){o.srcs.push(ss[i].src||'');}}catch(e){}try{var fr=document.querySelectorAll('iframe');for(var i=0;i<fr.length;i++){o.ifr.push(fr[i].src||'');}}catch(e){}try{var m2=document.querySelector('media-player');if(m2&&m2.shadowRoot){var v=m2.shadowRoot.querySelector('video');if(v){o.vs.push('SHADOW:'+(v.currentSrc||v.src||''));}}}catch(e){}try{for(var k in window){if(/video|player|source|stream/i.test(k)){try{var val=window[k];if(typeof val==='string'&&val.length>0&&val.length<500){o.keys.push(k+'='+val);}}catch(e){}}}}catch(e){}return JSON.stringify(o);})();
+    """.trimIndent()
+
+    /** Play click, for players that only fetch the stream on Play. */
+    private val clickJs = """
+        (function(){try{var b=document.querySelector('media-play-button')||document.querySelector('button[aria-label="Play"]')||document.querySelector('.media-play-button');if(b){b.click();return 'clicked';}var v=document.querySelector('video');if(v){v.play();return 'played';}var m=document.querySelector('media-player');if(m){m.click();return 'mp';}return 'noclick';}catch(e){return 'err';}})();
+    """.trimIndent()
+
+    /**
+     * Decodes one DOM-probe result (a JSON-encoded string from
+     * evaluateJavascript) into (direct media URLs, iframe srcs).
+     */
+    private fun parseDomResult(result: String?): Pair<Set<String>, Set<String>> {
+        if (result.isNullOrBlank() || result == "null") return emptySet<String>() to emptySet<String>()
+        val decoded = try {
+            (org.json.JSONTokener(result).nextValue() as? String ?: result).replace("\\/", "/")
+        } catch (_: Exception) {
+            result.replace("\\/", "/")
+        }
+        val media = LinkedHashSet<String>()
+        mediaRegex.findAll(decoded).forEach { media.add(it.groupValues[1]) }
+        val iframes = LinkedHashSet<String>()
+        try {
+            val obj = JSONObject(decoded)
+            val arr = obj.optJSONArray("ifr")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i).trim()
+                    if (s.startsWith("http")) iframes.add(s)
+                }
+            }
+        } catch (_: Exception) {}
+        return media to iframes
+    }
+
+    /**
+     * PRIMARY (v2): load the watch page in a WebView so its JavaScript
+     * runs and Turnstile passes, then capture the runtime-built video
+     * URL from the live network layer (shouldInterceptRequest), from
+     * hooked fetch/XHR response bodies, from console messages, and
+     * from a live DOM read. Adapted from TurkMood's proven warm-up
+     * sniff (invisible 1x1 WebView on the UI thread, latch + single
+     * countdown, UI-thread cleanup). No warm-up phase here — the watch
+     * page itself is the target. Finishes early ~2s after the first
+     * media hit (grace so a master playlist can follow a media one),
+     * hard timeout 22s, latch 25s. Returns webviewCode ok / fail /
+     * na-noctx / na-exc / na-mainthread.
+     */
+    private fun sniffWatchPage(pageUrl: String): SniffResult {
+        // loadLinks must never run this on the UI thread: the latch
+        // would deadlock with the WebView posts.
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return SniffResult(
+                emptySet(), emptySet(), emptySet(), null, emptySet(),
+                "na-mainthread", null, false
+            )
+        }
+        val found = Collections.synchronizedSet(LinkedHashSet<String>())
+        val intercepted = Collections.synchronizedSet(LinkedHashSet<String>())
+        val ajaxHits = Collections.synchronizedSet(LinkedHashSet<String>())
+        val domIframes = Collections.synchronizedSet(LinkedHashSet<String>())
+        var domFound: String? = null
+        var webviewCode = "na-noctx"
+        var pageCookies: String? = null
+        var cfClearance = false
+        val latch = CountDownLatch(1)
+        val done = AtomicBoolean(false)
+        val gracePosted = AtomicBoolean(false)
+        fun finish() {
+            if (done.compareAndSet(false, true)) latch.countDown()
+        }
+        val mainHandler = Handler(Looper.getMainLooper())
+        var timeoutRunnable: Runnable? = null
+        var graceRunnable: Runnable? = null
+        var domRunnable: Runnable? = null
+        var clickRunnable: Runnable? = null
+        var domFollowupRunnable: Runnable? = null
+        var webViewRef: WebView? = null
+        var dialogRef: Dialog? = null
+        var decorRef: ViewGroup? = null
+        val cleaned = AtomicBoolean(false)
+        fun cleanupOnUi() {
+            if (!cleaned.compareAndSet(false, true)) return
+            try { timeoutRunnable?.let { mainHandler.removeCallbacks(it) } } catch (_: Exception) {}
+            try { graceRunnable?.let { mainHandler.removeCallbacks(it) } } catch (_: Exception) {}
+            try { domRunnable?.let { mainHandler.removeCallbacks(it) } } catch (_: Exception) {}
+            try { clickRunnable?.let { mainHandler.removeCallbacks(it) } } catch (_: Exception) {}
+            try { domFollowupRunnable?.let { mainHandler.removeCallbacks(it) } } catch (_: Exception) {}
+            try { webViewRef?.stopLoading() } catch (_: Exception) {}
+            try { webViewRef?.destroy() } catch (_: Exception) {}
+            try { if (dialogRef?.isShowing == true) dialogRef?.dismiss() } catch (_: Exception) {}
+            try { decorRef?.removeView(webViewRef) } catch (_: Exception) {}
+        }
+        fun scheduleGrace() {
+            if (gracePosted.compareAndSet(false, true)) {
+                graceRunnable = Runnable { finish() }
+                mainHandler.postDelayed(graceRunnable!!, 2000L)
+            }
+        }
+        val junkHost = listOf(
+            "google", "facebook", "gstatic", "googletagmanager",
+            "twitter", "instagram", "doubleclick"
+        )
+        fun looksLikeMedia(u: String): Boolean {
+            val lower = u.lowercase()
+            if (!lower.contains(".m3u8") && !lower.contains(".mp4") &&
+                !lower.contains(".mpd") && !lower.contains(".webm") &&
+                !lower.contains(".mov")
+            ) return false
+            if (junkHost.any { lower.contains(it) }) return false
+            return true
+        }
+        // Context: plugin-injected first, then the app context.
+        val appCtx = appContext ?: runCatching { CloudStreamApp.context }.getOrNull()
+        val act = appCtx as? Activity
+        val dialogAct: Activity? = if (act != null && !act.isFinishing) act else null
+        val ctx: Context? = when {
+            dialogAct != null -> dialogAct
+            appCtx != null && appCtx !is Activity -> appCtx
+            else -> null
+        }
+        if (ctx == null) {
+            return SniffResult(
+                emptySet(), emptySet(), emptySet(), null, emptySet(),
+                "na-noctx", null, false
+            )
+        }
+        webviewCode = "fail"
+        try {
+            mainHandler.post {
+                try {
+                    val webView = WebView(ctx)
+                    webViewRef = webView
+                    webView.settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        blockNetworkImage = true
+                        userAgentString = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+                    }
+                    webView.addJavascriptInterface(object {
+                        @JavascriptInterface
+                        fun onFetch(u: String, body: String) {
+                            try {
+                                val m = mediaRegex.findAll(body.replace("\\/", "/"))
+                                    .map { it.groupValues[1] }.toSet()
+                                if (m.isNotEmpty()) {
+                                    found += m
+                                    scheduleGrace()
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }, "Android")
+                    webView.webChromeClient = object : WebChromeClient() {
+                        override fun onConsoleMessage(msg: ConsoleMessage?): Boolean {
+                            try {
+                                val m = mediaRegex.findAll(msg?.message() ?: "")
+                                    .map { it.groupValues[1] }.toSet()
+                                if (m.isNotEmpty()) {
+                                    found += m
+                                    scheduleGrace()
+                                }
+                            } catch (_: Exception) {}
+                            return super.onConsoleMessage(msg)
+                        }
+                    }
+                    var domReads = 0
+                    fun domRead() {
+                        if (domReads >= 3) return
+                        domReads++
+                        try { webView.evaluateJavascript(hookJs, null) } catch (_: Exception) {}
+                        try {
+                            webView.evaluateJavascript(domProbeJs) { result ->
+                                try {
+                                    val (media, iframes) = parseDomResult(result)
+                                    if (media.isNotEmpty()) {
+                                        if (domFound == null) domFound = pickBest(media)
+                                        found += media
+                                        scheduleGrace()
+                                    }
+                                    if (iframes.isNotEmpty()) domIframes += iframes
+                                    // One follow-up read when still nothing.
+                                    if (found.isEmpty() && domReads < 3) {
+                                        try {
+                                            domFollowupRunnable = Runnable { domRead() }
+                                            mainHandler.postDelayed(domFollowupRunnable!!, 5000L)
+                                        } catch (_: Exception) {}
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    webView.webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): android.webkit.WebResourceResponse? {
+                            try {
+                                val u = request?.url?.toString() ?: ""
+                                val lower = u.lowercase()
+                                if (lower.contains("admin-ajax.php") || lower.contains("wp-json")) {
+                                    ajaxHits.add(u)
+                                }
+                                if (looksLikeMedia(u)) {
+                                    intercepted.add(u)
+                                    found.add(u)
+                                    scheduleGrace()
+                                }
+                            } catch (_: Exception) {}
+                            return super.shouldInterceptRequest(view, request)
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            super.onPageFinished(view, url)
+                            try {
+                                val u = url ?: ""
+                                if (!u.contains("watch=")) return
+                                webviewCode = "ok"
+                                try { pageCookies = CookieManager.getInstance().getCookie(mainUrl) } catch (_: Exception) {}
+                                try { cfClearance = (pageCookies ?: "").contains("cf_clearance") } catch (_: Exception) {}
+                                try { view?.evaluateJavascript(hookJs, null) } catch (_: Exception) {}
+                                try { domRunnable?.let { mainHandler.removeCallbacks(it) } } catch (_: Exception) {}
+                                domRunnable = Runnable { domRead() }
+                                mainHandler.postDelayed(domRunnable!!, 3000L)
+                                try { clickRunnable?.let { mainHandler.removeCallbacks(it) } } catch (_: Exception) {}
+                                clickRunnable = Runnable {
+                                    try {
+                                        if (found.isEmpty()) {
+                                            view?.evaluateJavascript(clickJs, null)
+                                            try { domRunnable?.let { mainHandler.removeCallbacks(it) } } catch (_: Exception) {}
+                                            domRunnable = Runnable { domRead() }
+                                            mainHandler.postDelayed(domRunnable!!, 2000L)
+                                        }
+                                    } catch (_: Exception) {}
+                                }
+                                mainHandler.postDelayed(clickRunnable!!, 3500L)
+                            } catch (_: Exception) {}
+                        }
+                    }
+                    // Attach: invisible 1x1 dialog on an Activity, else
+                    // the decor view, else a bare application-context
+                    // WebView (never a "no activity" exit).
+                    if (dialogAct != null) {
+                        try {
+                            val dialog = Dialog(dialogAct)
+                            dialogRef = dialog
+                            dialog.setCancelable(false)
+                            dialog.setCanceledOnTouchOutside(false)
+                            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+                            dialog.window?.apply {
+                                setBackgroundDrawableResource(android.R.color.transparent)
+                                setDimAmount(0f)
+                                clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                                addFlags(
+                                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                )
+                                attributes = attributes?.apply {
+                                    width = 1; height = 1; x = -10000; y = -10000
+                                    gravity = Gravity.START or Gravity.TOP
+                                }
+                            }
+                            dialog.setContentView(webView, ViewGroup.LayoutParams(1, 1))
+                            dialog.show()
+                        } catch (_: Exception) {
+                            try {
+                                val decor = dialogAct.window?.decorView as? ViewGroup
+                                decorRef = decor
+                                decor?.addView(webView, ViewGroup.LayoutParams(1, 1))
+                            } catch (_: Exception) {}
+                        }
+                    }
+                    timeoutRunnable = Runnable { finish() }
+                    mainHandler.postDelayed(timeoutRunnable!!, 22000L)
+                    webView.loadUrl(pageUrl)
+                } catch (_: Exception) {
+                    webviewCode = "na-exc"
+                    finish()
+                }
+            }
+        } catch (_: Exception) {
+            webviewCode = "na-exc"
+            finish()
+        }
+        latch.await(25, TimeUnit.SECONDS)
+        try { mainHandler.post { cleanupOnUi() } } catch (_: Exception) {}
+        return SniffResult(
+            found.toSet(), intercepted.toSet(), ajaxHits.toSet(),
+            domFound, domIframes.toSet(), webviewCode, pageCookies, cfClearance
+        )
+    }
+
+    // ---------- static fallback ----------
+
+    private data class StaticResult(
+        val candidates: Set<String>,
+        val ajaxUrl: String?,
+        val nonceField: String?,
+        val nonce: String?,
+        val dataPostId: String?
+    )
+
+    private fun decodeB64(s: String): String? {
+        var t = s.trim()
+        val mod = t.length % 4
+        if (mod != 0) t += "=".repeat(4 - mod)
+        for (flags in listOf(Base64.DEFAULT, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)) {
+            try {
+                val bytes = Base64.decode(t, flags)
+                val out = String(bytes, Charsets.UTF_8)
+                if (out.isNotBlank()) return out
+            } catch (_: IllegalArgumentException) {}
+        }
+        return null
+    }
+
+    /**
+     * Static scan of one watch page's HTML: the v1 five patterns plus
+     * named config keys (video_url / embed_url / file / source),
+     * config-object windows (videoData / playerConfig / sources /
+     * playlist), and Base64 blobs that decode to http(s) (aHR0c…).
+     * Also pulls the admin-ajax endpoint + nonce + post id for the
+     * single POST attempt.
+     */
+    private fun staticScan(html: String): StaticResult {
         val candidates = LinkedHashSet<String>()
-        if (html != null) {
-            // 1. Player element: <media-player src="...">.
-            Regex(
-                """<media-player[^>]*?\s(?:src|data-src)\s*=\s*["']([^"']+)["']""",
-                RegexOption.IGNORE_CASE
-            ).findAll(html).forEach { m -> candidates += m.groupValues[1].trim() }
-            // 2. Direct HLS playlists.
-            Regex("""https?://[^\s"'<>\\]+\.m3u8(\?[^\s"'<>\\]*)?""")
-                .findAll(html).forEach { m -> candidates += m.value }
-            // 3. Direct mp4 files.
-            Regex("""https?://[^\s"'<>\\]+\.mp4(\?[^\s"'<>\\]*)?""")
-                .findAll(html).forEach { m -> candidates += m.value }
-            // 4. JS file/src assignments: "file": "URL", src: "URL".
-            Regex("""(?:"file"|'file'|src)\s*:\s*["'](https?://[^"']+)["']""")
-                .findAll(html).forEach { m -> candidates += m.groupValues[1].trim() }
-            // 5. <source> / <video> tags.
-            Regex(
-                """<(?:source|video)[^>]*?\ssrc\s*=\s*["']([^"']+)["']""",
-                RegexOption.IGNORE_CASE
-            ).findAll(html).forEach { m -> candidates += m.groupValues[1].trim() }
+        // v1 pattern 1: player element src.
+        Regex(
+            """<media-player[^>]*?\s(?:src|data-src)\s*=\s*["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE
+        ).findAll(html).forEach { m -> candidates += m.groupValues[1].trim() }
+        // v1 pattern 2: direct HLS playlists.
+        Regex("""https?://[^\s"'<>\\]+\.m3u8(\?[^\s"'<>\\]*)?""")
+            .findAll(html).forEach { m -> candidates += m.value }
+        // v1 pattern 3: direct mp4 files.
+        Regex("""https?://[^\s"'<>\\]+\.mp4(\?[^\s"'<>\\]*)?""")
+            .findAll(html).forEach { m -> candidates += m.value }
+        // v1 pattern 4: JS file/src assignments.
+        Regex("""(?:"file"|'file'|src)\s*:\s*["'](https?://[^"']+)["']""")
+            .findAll(html).forEach { m -> candidates += m.groupValues[1].trim() }
+        // v1 pattern 5: <source> / <video> tags.
+        Regex(
+            """<(?:source|video)[^>]*?\ssrc\s*=\s*["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE
+        ).findAll(html).forEach { m -> candidates += m.groupValues[1].trim() }
+        // v2: named config keys.
+        Regex("""["']?(?:video_url|embed_url|videoUrl|embedUrl|file|source)["']?\s*[:=]\s*["'](https?://[^"']+)["']""")
+            .findAll(html).forEach { m -> candidates += m.groupValues[1].trim() }
+        // v2: config-object windows (videoData / playerConfig / sources
+        // / playlist) — scan the text right after each key.
+        for (key in listOf("videoData", "playerConfig", "sources", "playlist")) {
+            var idx = html.indexOf(key)
+            var guard = 0
+            while (idx >= 0 && guard < 5) {
+                val end = minOf(html.length, idx + 8000)
+                mediaRegex.findAll(html.substring(idx, end)).forEach { candidates += it.groupValues[1] }
+                idx = html.indexOf(key, idx + key.length)
+                guard++
+            }
         }
-
-        // Keep only usable video URLs: drop site pages, scripts, styles,
-        // images, fonts and analytics/tracking hosts.
+        // v2: Base64 blobs that decode to http(s) — "aHR0c" is the
+        // Base64 head of "http". Bounded to 20 decodes.
+        var decodedCount = 0
+        for (m in Regex("""aHR0c[A-Za-z0-9+/]{8,}={0,2}""").findAll(html)) {
+            if (decodedCount >= 20) break
+            val decoded = decodeB64(m.value) ?: continue
+            decodedCount++
+            mediaRegex.findAll(decoded).forEach { candidates += it.groupValues[1] }
+            val u = decoded.trim()
+            if (u.startsWith("http") && (u.contains(".m3u8") || u.contains(".mp4"))) candidates += u
+        }
+        // Keep only usable video URLs (same junk rules as v1).
         val junkExt = listOf(
             ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp",
             ".svg", ".ico", ".woff", ".woff2", ".ttf"
@@ -486,41 +887,218 @@ class CinaManaProvider : MainAPI() {
             if (junkHost.any { lower.contains(it) }) return@mapNotNull null
             if (u.contains("cinamana.online") && !lower.contains(".m3u8") && !lower.contains(".mp4")) return@mapNotNull null
             u
-        }.distinct()
+        }.toSet()
+        // Admin-ajax endpoint + nonce + post id for the single POST.
+        val ajaxUrl = Regex("""ajaxurl\s*[:=]\s*["']([^"']+)["']""").find(html)?.groupValues?.get(1)?.trim()
+            ?: if (html.contains("admin-ajax.php")) "$mainUrl/wp-admin/admin-ajax.php" else null
+        var nonceField: String? = null
+        var nonce: String? = null
+        Regex("""["']?(nonce|security|_ajax_nonce|_wpnonce)["']?\s*[:=]\s*["']([A-Za-z0-9]{6,})["']""").find(html)?.let {
+            nonceField = it.groupValues[1]
+            nonce = it.groupValues[2]
+        }
+        if (nonce == null) {
+            Regex("""data-nonce\s*=\s*["']([^"']+)["']""").find(html)?.let {
+                nonceField = "nonce"
+                nonce = it.groupValues[1]
+            }
+        }
+        val dataPostId = Regex("""data-(?:post-id|post|id)\s*=\s*["'](\d+)["']""").find(html)?.groupValues?.get(1)
+        return StaticResult(kept, ajaxUrl, nonceField, nonce, dataPostId)
+    }
 
+    private suspend fun fetchWatchHtml(url: String): Pair<String, String?> {
+        var res = runCatching {
+            app.get(url, headers = browserHeaders, referer = "$mainUrl/main/", interceptor = cloudflareKiller)
+        }.getOrNull()
+        if (res == null || res.code != 200) {
+            Thread.sleep(1200)
+            res = runCatching {
+                app.get(url, headers = browserHeaders, referer = "$mainUrl/main/", interceptor = cloudflareKiller)
+            }.getOrNull() ?: res
+        }
+        if (res == null) return "err" to null
+        return res.code.toString() to (if (res.code == 200) runCatching { res.text }.getOrNull() else null)
+    }
+
+    private fun parseCookies(header: String?): Map<String, String> {
+        if (header.isNullOrBlank()) return emptyMap()
+        val out = HashMap<String, String>()
+        for (part in header.split(";")) {
+            val p = part.trim()
+            val eq = p.indexOf("=")
+            if (eq > 0) {
+                val k = p.substring(0, eq).trim()
+                val v = p.substring(eq + 1).trim()
+                if (k.isNotBlank()) out[k] = v
+            }
+        }
+        return out
+    }
+
+    /**
+     * ONE admin-ajax POST (never a loop of actions): action get_video
+     * with the post id and the nonce from the page, in the same session
+     * as the WebView (its cookies are passed through). Returns the
+     * HTTP code and the body (or null). A 0 / 403 body ends the
+     * attempt — it is reported in the DEBUG line, not retried.
+     */
+    private suspend fun tryAdminAjax(
+        ajaxUrl: String,
+        postId: String,
+        nonceField: String,
+        nonce: String,
+        pageUrl: String,
+        cookieHeader: String?
+    ): Pair<Int, String?> {
+        val form = mapOf("action" to "get_video", "post_id" to postId, nonceField to nonce)
+        val headers = HashMap<String, String>()
+        headers.putAll(browserHeaders)
+        headers["X-Requested-With"] = "XMLHttpRequest"
+        val cookies = parseCookies(cookieHeader)
+        return try {
+            val res = if (cookies.isNotEmpty()) {
+                app.post(ajaxUrl, data = form, referer = pageUrl, headers = headers, cookies = cookies)
+            } else {
+                app.post(ajaxUrl, data = form, referer = pageUrl, headers = headers)
+            }
+            val body = runCatching { res.text }.getOrNull()
+            res.code to body
+        } catch (_: Exception) {
+            -1 to null
+        }
+    }
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        return try {
+            loadLinksInner(data, isCasting, subtitleCallback, callback)
+        } catch (e: Throwable) {
+            // Never die silently: the failure becomes a visible DEBUG
+            // source instead of "no links".
+            runCatching {
+                callback(
+                    newExtractorLink(
+                        "CinaMana",
+                        "DBG v2 crash ${e.javaClass.simpleName}",
+                        "http://127.0.0.1/cinamana-debug",
+                        ExtractorLinkType.M3U8
+                    ) { this.quality = Qualities.Unknown.value }
+                )
+            }
+            true
+        }
+    }
+
+    private suspend fun loadLinksInner(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        // Phase A — WebView sniff (primary): let the page's JS run and
+        // intercept the live traffic + read the live DOM.
+        val sniff = sniffWatchPage(data)
+        val allMedia = LinkedHashSet<String>()
+        allMedia += sniff.found
+        var best = pickBest(allMedia)
+        val domStatus = if (sniff.domFound != null) "found" else "none"
+        var ajaxStatus = "none"
+        var fetchCode = "wv"
+        var embedUrl: String? = null
+        // Phase B — static fallback (only when the WebView found
+        // nothing): the v1 patterns plus config keys and Base64 blobs.
+        if (best == null) {
+            val (code, html) = fetchWatchHtml(data)
+            fetchCode = code
+            if (html != null) {
+                val st = staticScan(html)
+                allMedia += st.candidates
+                best = pickBest(allMedia)
+                // Phase C — ONE admin-ajax attempt (only when nothing
+                // was found yet and the page gave us an endpoint +
+                // nonce + post id).
+                if (best == null && st.ajaxUrl != null && st.nonce != null) {
+                    val postId = st.dataPostId ?: watchId(data)
+                    if (postId != null) {
+                        val (ajaxCode, ajaxBody) = tryAdminAjax(
+                            st.ajaxUrl, postId, st.nonceField ?: "nonce", st.nonce, data, sniff.cookies
+                        )
+                        ajaxStatus = "get_video:$ajaxCode"
+                        if (ajaxCode in 200..299 && ajaxBody != null) {
+                            val bodyText = ajaxBody.replace("\\/", "/")
+                            val ajaxMedia = LinkedHashSet<String>()
+                            mediaRegex.findAll(bodyText).forEach { ajaxMedia.add(it.groupValues[1]) }
+                            allMedia += ajaxMedia
+                            best = pickBest(allMedia)
+                            if (best == null) {
+                                val emb = Regex(""""(?:embed(?:_url)?|url|src)"\s*:\s*"(https?://[^"]+)"""")
+                                    .find(bodyText)?.groupValues?.get(1)
+                                    ?: Regex("""<iframe[^>]+src\s*=\s*["'](https?://[^"']+)["']""")
+                                        .find(bodyText)?.groupValues?.get(1)
+                                if (emb != null) embedUrl = emb
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A DOM iframe (embed) is the last resort when no direct media
+        // turned up anywhere.
+        if (best == null && embedUrl == null && sniff.domIframes.isNotEmpty()) {
+            embedUrl = sniff.domIframes.firstOrNull { !it.contains("cinamana.online") }
+                ?: sniff.domIframes.firstOrNull()
+        }
+        // Emit the best direct link (master .m3u8 preferred).
         var m3u8Count = 0
         var mp4Count = 0
-        for (u in kept) {
+        for (u in allMedia) {
             val lower = u.lowercase()
             if (lower.contains(".m3u8")) m3u8Count++
             if (lower.contains(".mp4")) mp4Count++
+        }
+        if (best != null) {
+            val lower = best.lowercase()
             val type = if (lower.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             callback(
-                newExtractorLink("CinaMana", hostOf(u), u, type) {
+                newExtractorLink("CinaMana", hostOf(best), best, type) {
                     this.referer = data
                     this.headers = browserHeaders
-                    this.quality = qualityOf(u)
+                    this.quality = qualityOf(best)
                 }
             )
         }
-
-        // DEBUG line (unroutable — never a playable clip): what the
-        // extraction found on this watch page.
-        val firstDom = kept.firstOrNull()?.let { hostOf(it) } ?: "none"
-        val dbgName = if (fetchCode == "err") {
+        // Embed URL: resolve through the stock extractors.
+        if (best == null && embedUrl != null) {
+            runCatching { loadExtractor(embedUrl, data, subtitleCallback, callback) }
+        }
+        // DEBUG lines (always emitted, unroutable — never a playable clip).
+        val firstDom = best?.let { hostOf(it) } ?: "none"
+        val dbgV1 = if (fetchCode == "err") {
             "DBG v1 fetch=err cand=0 m3u8=0 mp4=0 dom=none"
         } else {
-            "DBG v1 fetch=$fetchCode cand=${kept.size} m3u8=$m3u8Count mp4=$mp4Count dom=$firstDom"
+            "DBG v1 fetch=$fetchCode cand=${allMedia.size} m3u8=$m3u8Count mp4=$mp4Count dom=$firstDom"
         }
         callback(
             newExtractorLink(
                 "CinaMana",
-                dbgName,
+                dbgV1,
                 "http://127.0.0.1/cinamana-debug",
                 ExtractorLinkType.M3U8
-            ) {
-                this.quality = Qualities.Unknown.value
-            }
+            ) { this.quality = Qualities.Unknown.value }
+        )
+        val dbgV2 = "DBG v2 webview=${sniff.webviewCode} intercept=${sniff.intercepted.size} dom=$domStatus ajax=$ajaxStatus ajaxhit=${sniff.ajaxHits.size}"
+        callback(
+            newExtractorLink(
+                "CinaMana",
+                dbgV2,
+                "http://127.0.0.1/cinamana-debug",
+                ExtractorLinkType.M3U8
+            ) { this.quality = Qualities.Unknown.value }
         )
         return true
     }

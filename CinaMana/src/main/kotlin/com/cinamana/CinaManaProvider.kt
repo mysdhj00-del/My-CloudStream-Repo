@@ -58,7 +58,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * CinaMana (cinamana.online — سينمانا شبكتي) provider, v4 BUGFIX.
+ * CinaMana (cinamana.online — سينمانا شبكتي) provider, v5 HOME PAGINATION.
  *
  * Site (verified live on the phone's browser, 2026-11-29):
  * - WordPress, theme "cinemana". Cloudflare Turnstile blocks every
@@ -83,15 +83,32 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   attaches the WebView's cookies (plus the site Origin) to every
  *   emitted link and emits ALL captured URLs as separate sources
  *   (cap 8) instead of only the best one.
+ * - v5 (home pagination, playback untouched): the two main
+ *   sections + Anime now use the site's REAL listing pages —
+ *   /movies/, /series/ and /عالم-الأنمي/ (24 cards/page,
+ *   /page/<N>/ pagination, hasNext from the next-page / «التالي»
+ *   link). Only «اعمال تركية» and «رعب» keep the v4 WP REST API
+ *   category pagination (no standalone listing pages exist for
+ *   them). Card URLs are normalized to the canonical
+ *   watch=<id>/ form (listing hrefs are /movies/?watch=<id>).
+ *   Seasons stacked: episodes sort strictly by (season, episode)
+ *   so S1, then S2, then S3 appear under each other in the episode
+ *   list; a best-effort season-button-data parse (data-season,
+ *   season-N id/class, onclick, data-episodes JSON, hidden
+ *   per-season list) adds any other seasons' episodes the buttons
+ *   carry. No WebView click-through in load(). If the page holds
+ *   only the active season's data, only that season can appear —
+ *   the phone test must confirm.
  * - v4 (bugfix, playback untouched): detail poster from WP
  *   featured_media / og:image (the first background-image on the
  *   page is a shared site image); episodes deduped by
  *   (season, episode) with season tracked from the active season
  *   button plus best-effort <script> episode data; home sections
- *   paginate through the WP REST API (categories + posts); search
- *   runs through the WP REST API (the ?s= HTML page has no
- *   next-page link). The 6th home section «استكمل المشاهدة» is
- *   deliberately NOT added (per-user browser state, not catalog).
+ *   paginated through the WP REST API (categories + posts) — now
+ *   only for Turkish + Horror; search runs through the WP REST
+ *   API (the ?s= HTML page has no next-page link). The 6th home
+ *   section «استكمل المشاهدة» is deliberately NOT added
+ *   (per-user browser state, not catalog).
  * - No subtitle info was seen on the site, so v4 has no subtitle gear.
  * - No trailer. No background fill. No other-site code.
  */
@@ -237,7 +254,10 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             if (rawTitle.isBlank()) return null
             val title = cleanTitle(rawTitle)
             if (title.isBlank()) return null
-            val url = fixUrl(href)
+            // Listing pages link /movies/?watch=<id> or
+            // /series/?watch=<id> — normalize to the canonical
+            // watch page so load() always fetches watch=<id>/.
+            val url = watchId(href)?.let { "$mainUrl/watch=$it/" } ?: fixUrl(href)
             val poster = backgroundPoster(a)
             val year = yearOf(rawTitle)
             when (typeFor(section, rawTitle)) {
@@ -292,7 +312,7 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         return out
     }
 
-    // ---------- home (v4: WP REST pagination) ----------
+    // ---------- home (v5: listing pages; REST for Turkish/Horror) ----------
 
     /** Keywords (Arabic or Latin) matching a section name to a WP
      * category name/slug. */
@@ -422,21 +442,81 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         }.getOrNull()
     }
 
+    // ---------- home (v5: real listing pages + REST fallback) ----------
+
+    /** Real listing page for a section, or null when none exists.
+     * Movies, series and Anime have standalone listings (24
+     * cards/page, /page/<N>/ pagination); Turkish and Horror do
+     * not, so they keep the v4 WP REST API pagination. The Anime
+     * slug is percent-encoded (decoded Arabic works in a browser,
+     * the encoded form is what the server serves and what
+     * app.get handles deterministically). */
+    private fun listingBaseUrl(section: String): String? = when (section) {
+        "أحدث الأفلام" -> "$mainUrl/movies/"
+        "أحدث المسلسلات" -> "$mainUrl/series/"
+        "Anime 🉐" -> "$mainUrl/%D8%B9%D8%A7%D9%84%D9%85-%D8%A7%D9%84%D8%A3%D9%86%D9%85%D9%8A/"
+        else -> null
+    }
+
+    /**
+     * Cards of a listing page (/movies/, /series/,
+     * /عالم-الأنمي/): every <a> to watch=<id> holding an <h3>
+     * title is a card (same shape as home cards). Dedup by
+     * canonical watch URL — a card can appear twice on the page
+     * (e.g. hero + grid). One bad card never kills the page.
+     */
+    private fun parseListingCards(doc: Document, section: String): List<SearchResponse> {
+        val out = ArrayList<SearchResponse>()
+        val seen = HashSet<String>()
+        for (a in doc.select("a[href*=watch=]")) {
+            if (a.selectFirst("h3") == null) continue
+            val card = runCatching { buildCard(a, section) }.getOrNull() ?: continue
+            if (!seen.add(card.url)) continue
+            out.add(card)
+        }
+        return out
+    }
+
+    /** hasNext for a listing page: a link to the next page (its
+     * href carries page/<N+1>) or a «التالي» link with a real
+     * href (a disabled pager button with no href does not count). */
+    private fun listingHasNext(doc: Document, page: Int): Boolean =
+        doc.select("a[href]").any {
+            val h = it.attr("href")
+            h.contains("page/${page + 1}") ||
+                (norm(it.text()).contains("التالي") && h.isNotBlank() && h != "#")
+        }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // v4: paginate each section through the WP REST API (the
-        // /main/ HTML has only 12 cards and no "more" link). REST for
-        // ALL pages when a category matches; fall back to the /main/
-        // HTML for page 1 (and empty for page>1) when the category
-        // cannot be matched or the REST call fails.
-        val cats = runCatching { wpCategories() }.getOrNull()
-        val cat = cats?.let { matchCategory(request.name, it) }
-        if (cat != null) {
-            val rest = runCatching { wpCategoryPosts(cat.id, page, request.name) }.getOrNull()
-            if (rest != null) {
-                if (rest.first.isNotEmpty() || page > 1) {
-                    return newHomePageResponse(request.name, rest.first, hasNext = rest.second)
+        // v5: movies, series and Anime have real listing pages
+        // (24 cards/page, /page/<N>/). Turkish + Horror keep the
+        // v4 WP REST API (no standalone pages exist for them).
+        // /main/ HTML is the last-resort fallback for page 1 only.
+        val listing = listingBaseUrl(request.name)
+        if (listing != null) {
+            val url = if (page <= 1) listing else "$listing/page/$page/"
+            val res = runCatching {
+                app.get(url, headers = browserHeaders, interceptor = cloudflareKiller)
+            }.getOrNull()
+            if (res != null && res.code == 200) {
+                val items = parseListingCards(res.document, request.name)
+                return newHomePageResponse(
+                    request.name, items, hasNext = listingHasNext(res.document, page)
+                )
+            }
+            // Listing fetch failed — fall through to the /main/
+            // HTML fallback for page 1 below.
+        } else {
+            val cats = runCatching { wpCategories() }.getOrNull()
+            val cat = cats?.let { matchCategory(request.name, it) }
+            if (cat != null) {
+                val rest = runCatching { wpCategoryPosts(cat.id, page, request.name) }.getOrNull()
+                if (rest != null) {
+                    if (rest.first.isNotEmpty() || page > 1) {
+                        return newHomePageResponse(request.name, rest.first, hasNext = rest.second)
+                    }
+                    // Empty page 1: fall through to the /main/ HTML below.
                 }
-                // Empty page 1: fall through to the /main/ HTML below.
             }
         }
         if (page > 1) return newHomePageResponse(request.name, emptyList(), hasNext = false)
@@ -649,6 +729,82 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         }
     }
 
+    /**
+     * Best-effort (v5): season buttons may carry the other seasons'
+     * episode data in their own attributes or in a nearby container
+     * (data-season, an id/class like season-2, a season number in
+     * onclick, a data-episodes JSON, or a hidden per-season episode
+     * list inside the button's container). For every element that
+     * names a season, search its attribute values and its own HTML
+     * for watch=<id> URLs and add each one with that season and
+     * the episode number found nearest the URL (EP N / «الحلقة N»
+     * / "episode":N). Adds only pairs not already collected.
+     * data-id is deliberately NOT read as a season (it is a post
+     * id), but its value is still scanned for watch= URLs like
+     * every other attribute. Never breaks the <a> parsing.
+     */
+    private fun parseSeasonButtonData(
+        doc: Document, episodes: MutableList<Episode>, seenEp: MutableSet<String>
+    ) {
+        val watchRe = Regex("""watch=(\d+)""")
+        val epRe = Regex("""(?:الحلقة|EP)\s*(\d{1,4})|["']?episode["']?\s*:\s*(\d{1,4})""", RegexOption.IGNORE_CASE)
+        val seasonAttrRe = Regex("""(?:season|الموسم)[-_ ]?(\d{1,2})""", RegexOption.IGNORE_CASE)
+        val onclickSeasonRe = Regex("""(?:season|الموسم)\s*[=:(\[]\s*(\d{1,2})""")
+        for (el in doc.allElements) {
+            // Season for this element: data-season first, then an
+            // id/class like season-2, then its own label text, then
+            // a season number inside onclick. Skip the element
+            // entirely when it names no season (its HTML is only
+            // read for elements that do — the page is large).
+            val season = el.attr("data-season").toIntOrNull()
+                ?: seasonAttrRe.find(el.attr("id") + " " + el.attr("class"))
+                    ?.groupValues?.get(1)?.toIntOrNull()
+                ?: run {
+                    val own = norm(el.ownText())
+                    if (own.isNotBlank() && own.length <= 24) seasonFromText(own) else null
+                }
+                ?: onclickSeasonRe.find(el.attr("onclick"))
+                    ?.groupValues?.get(1)?.toIntOrNull()
+                ?: continue
+            // Text blobs that may hold this season's episode URLs:
+            // every attribute value with a watch= URL + the
+            // element's own HTML (covers a hidden per-season
+            // episode list inside a container).
+            val blobs = ArrayList<String>()
+            for (attr in el.attributes()) {
+                val v = attr.value
+                if (v.contains("watch=")) blobs.add(v)
+            }
+            val ownHtml = el.html()
+            if (ownHtml.contains("watch=")) blobs.add(ownHtml)
+            if (blobs.isEmpty()) continue
+            for (blob in blobs) {
+                for (m in watchRe.findAll(blob)) {
+                    val id = m.groupValues[1]
+                    val start = maxOf(0, m.range.first - 400)
+                    val end = minOf(blob.length, m.range.last + 400)
+                    val before = blob.substring(start, m.range.first)
+                    val after = blob.substring(m.range.last, end)
+                    val epNum = epRe.findAll(before).lastOrNull()?.let {
+                        it.groupValues[1].ifBlank { it.groupValues[2] }.toIntOrNull()
+                    } ?: epRe.find(after)?.let {
+                        it.groupValues[1].ifBlank { it.groupValues[2] }.toIntOrNull()
+                    } ?: continue
+                    val key = "$season:$epNum"
+                    if (!seenEp.add(key)) continue
+                    val epUrl = fixUrl("$mainUrl/watch=$id/")
+                    episodes.add(
+                        newEpisode(epUrl) {
+                            this.name = "الحلقة $epNum"
+                            this.season = season
+                            this.episode = epNum
+                        }
+                    )
+                }
+            }
+        }
+    }
+
     private fun seasonFromText(text: String): Int? {
         Regex("""(?:الموسم|موسم)\s*(\d{1,2})""").find(text)
             ?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
@@ -785,6 +941,13 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             if (js.isBlank()) continue
             runCatching { parseScriptEpisodes(js, episodes, seenEp) }
         }
+        // Best-effort (v5): season buttons may carry the other
+        // seasons' episode data in their attributes or a nearby
+        // container (data-season, season-N id/class, onclick,
+        // data-episodes JSON, hidden per-season list).
+        runCatching { parseSeasonButtonData(doc, episodes, seenEp) }
+        // Seasons stacked under each other: strictly (season,
+        // episode) order — S1 E1..En, then S2, then S3.
         episodes.sortWith(compareBy({ it.season ?: 1 }, { it.episode ?: 0 }))
 
         return if (episodes.isNotEmpty()) {

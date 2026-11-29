@@ -57,7 +57,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * CinaMana (cinamana.online — سينمانا شبكتي) provider, v2 DIAGNOSTIC.
+ * CinaMana (cinamana.online — سينمانا شبكتي) provider, v3 DIAGNOSTIC.
  *
  * Site (verified live on the phone's browser, 2026-11-29):
  * - WordPress, theme "cinemana". Cloudflare Turnstile blocks every
@@ -76,6 +76,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   fetch/XHR hook and a live DOM read, so the runtime-built video
  *   URL is captured. Static HTML + a single admin-ajax POST remain as
  *   fallback. Two DEBUG lines report what each stage found.
+ * - v3: v2 captured the URLs on the phone (cand=5 m3u8) but the
+ *   video did not play — the emitted link carried no session
+ *   cookies, so the CDN rejects the player's direct request. v3
+ *   attaches the WebView's cookies (plus the site Origin) to every
+ *   emitted link and emits ALL captured URLs as separate sources
+ *   (cap 8) instead of only the best one.
  * - No subtitle info was seen on the site, so v2 has no subtitle gear.
  * - No trailer. No background fill. No other-site code.
  */
@@ -463,6 +469,56 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         clean.firstOrNull { it.contains(".m3u8") }?.let { return it }
         clean.firstOrNull { it.contains(".mp4") }?.let { return it }
         return clean.firstOrNull()
+    }
+
+    /**
+     * v3: every captured media URL, ordered — best (master .m3u8)
+     * first, then the remaining .m3u8s, then .mp4s, then the rest.
+     * Each one is emitted as its own source, so the user can try
+     * every captured URL instead of only the best one.
+     */
+    private fun orderedMedia(urls: Collection<String>): List<String> {
+        val clean = urls.mapNotNull { fixUrlNull(it.trim()) }
+            .filter { it.startsWith("http") }.distinct()
+        if (clean.isEmpty()) return emptyList()
+        val best = pickBest(clean)
+        val rest = clean.filter { it != best }
+        val out = ArrayList<String>()
+        if (best != null) out.add(best)
+        out += rest.filter { it.lowercase().contains(".m3u8") }
+        out += rest.filter { it.lowercase().contains(".mp4") }
+        out += rest.filter {
+            val l = it.lowercase()
+            !l.contains(".m3u8") && !l.contains(".mp4")
+        }
+        return out
+    }
+
+    /**
+     * v3: source name by host; a second URL on the same host gets the
+     * quality appended ("host 720p"), a further one gets an index
+     * ("host 720p #2") — every source stays distinguishable.
+     */
+    private fun uniqueSourceName(u: String, used: MutableSet<String>): String {
+        val host = hostOf(u)
+        val qLabel = when (qualityOf(u)) {
+            Qualities.P2160.value -> "2160p"
+            Qualities.P1080.value -> "1080p"
+            Qualities.P720.value -> "720p"
+            Qualities.P480.value -> "480p"
+            Qualities.P360.value -> "360p"
+            else -> null
+        }
+        var name = host
+        if (!used.add(name)) {
+            name = if (qLabel != null) "$host $qLabel" else host
+            var n = 2
+            while (!used.add(name)) {
+                name = if (qLabel != null) "$host $qLabel #$n" else "$host #$n"
+                n++
+            }
+        }
+        return name
     }
 
     /** One WebView sniff run over a watch page. */
@@ -1053,7 +1109,16 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             embedUrl = sniff.domIframes.firstOrNull { !it.contains("cinamana.online") }
                 ?: sniff.domIframes.firstOrNull()
         }
-        // Emit the best direct link (master .m3u8 preferred).
+        // v3: EVERY captured media URL is its own source (master
+        // first), so the user can try each one. Each link carries the
+        // WebView session cookies — v2 proved the CDN rejects the
+        // player's cookie-less direct request — plus the site Origin.
+        // Cap at 8 emitted video sources.
+        val cookieHeader = sniff.cookies?.takeIf { it.isNotBlank() }
+        val videoHeaders = HashMap<String, String>()
+        videoHeaders.putAll(browserHeaders)
+        videoHeaders["Origin"] = "https://cinamana.online"
+        if (cookieHeader != null) videoHeaders["Cookie"] = cookieHeader
         var m3u8Count = 0
         var mp4Count = 0
         for (u in allMedia) {
@@ -1061,19 +1126,24 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             if (lower.contains(".m3u8")) m3u8Count++
             if (lower.contains(".mp4")) mp4Count++
         }
-        if (best != null) {
-            val lower = best.lowercase()
+        val ordered = orderedMedia(allMedia).take(8)
+        val usedNames = HashSet<String>()
+        var emittedSources = 0
+        for (u in ordered) {
+            val lower = u.lowercase()
             val type = if (lower.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             callback(
-                newExtractorLink("CinaMana", hostOf(best), best, type) {
+                newExtractorLink("CinaMana", uniqueSourceName(u, usedNames), u, type) {
                     this.referer = data
-                    this.headers = browserHeaders
-                    this.quality = qualityOf(best)
+                    this.headers = videoHeaders
+                    this.quality = qualityOf(u)
                 }
             )
+            emittedSources++
         }
-        // Embed URL: resolve through the stock extractors.
-        if (best == null && embedUrl != null) {
+        // Embed URL: resolve through the stock extractors (only when
+        // no direct media was emitted).
+        if (emittedSources == 0 && embedUrl != null) {
             runCatching { loadExtractor(embedUrl, data, subtitleCallback, callback) }
         }
         // DEBUG lines (always emitted, unroutable — never a playable clip).
@@ -1091,7 +1161,8 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
                 ExtractorLinkType.M3U8
             ) { this.quality = Qualities.Unknown.value }
         )
-        val dbgV2 = "DBG v2 webview=${sniff.webviewCode} intercept=${sniff.intercepted.size} dom=$domStatus ajax=$ajaxStatus ajaxhit=${sniff.ajaxHits.size}"
+        val ckFlag = if (cookieHeader != null && emittedSources > 0) 1 else 0
+        val dbgV2 = "DBG v2 webview=${sniff.webviewCode} intercept=${sniff.intercepted.size} dom=$domStatus ajax=$ajaxStatus ajaxhit=${sniff.ajaxHits.size} ck=$ckFlag src=$emittedSources"
         callback(
             newExtractorLink(
                 "CinaMana",

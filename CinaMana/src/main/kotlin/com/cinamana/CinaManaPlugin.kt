@@ -8,10 +8,13 @@ import com.lagradost.cloudstream3.plugins.Plugin
 
 /**
  * Subtitle mode gear (v8, user order 2026-11-30: «أضف ترس الترجمة»):
- * three options at playback — Arabic, English, or Arabic + English
- * merged. Volatile so the provider reads it without a Context;
- * persisted so it survives app restarts (restored in load()).
- * Same shape as Goojara's proven gear.
+ * three options — Arabic, English, or Arabic + English merged.
+ * Volatile so the provider reads it without a Context; persisted so
+ * it survives app restarts (restored in load()).
+ * v9: the gear sets only which track is FIRST (the player's
+ * default); emitSubs now offers ALL three modes in the PLAYER
+ * menu, because Sozo shows no plugin settings gear — the choice
+ * must live in the player. Same shape as Goojara's proven gear.
  */
 object CinaManaSubs {
     @Volatile

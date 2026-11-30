@@ -1221,15 +1221,17 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
         }
     }
 
-    // ---------- subtitle gear (3 modes, v8) ----------
+    // ---------- subtitle gear (3 modes, v8; player menu, v9) ----------
     // Pattern: Goojara's emitSubs (IMDb suggest -> OpenSubtitles v3
     // Strem endpoint -> sync-first ranking) + the MovieBoxIN dual
     // flow (relay /relay/mergesubs first, local merge + /relay/store
     // fallback, singles when neither merge works) + AnimeSubs'
     // local VTT parse/merge helpers. Ready tracks only — NO machine
-    // translation in v8. Best-effort: emitSubs never throws and
+    // translation. Best-effort: emitSubs never throws and
     // loadLinks calls it inside runCatching, so subtitles can never
-    // block video.
+    // block video. v9: ALL three modes are emitted in the PLAYER
+    // menu (Sozo shows no settings gear); the gear mode only
+    // decides which track is first (the player's default).
 
     private val relayBase = "https://anime-subs-relay.mysdhj00-del.deno.net"
 
@@ -1560,60 +1562,48 @@ class CinaManaProvider(private val appContext: Context? = null) : MainAPI() {
             }.getOrNull() ?: return "sub:no-match"
             val ara = bestSubFor(arr, "ara")
             val eng = bestSubFor(arr, "eng")
+            // v9 (Sozo has no settings gear): emit ALL available
+            // subtitle modes in the PLAYER menu, so the user picks
+            // Arabic / English / Arabic+English there. The gear mode
+            // only decides which track is FIRST (the player's
+            // default); the gear still works in CloudStream.
+            var dualUrl: String? = null
+            if (ara != null && eng != null) {
+                // (1) Relay merge first — checked for a real
+                // WEBVTT answer before it is emitted.
+                val mergeUrl = StringBuilder("$relayBase/relay/mergesubs?eng=")
+                    .append(URLEncoder.encode(eng, "UTF-8"))
+                    .append("&ara=")
+                    .append(URLEncoder.encode(ara, "UTF-8"))
+                    .toString()
+                val mergeOk = runCatching {
+                    val r = app.get(mergeUrl, headers = browserHeaders)
+                    r.code in 200..299 && r.text.contains("WEBVTT")
+                }.getOrDefault(false)
+                // (2) Local merge fallback for the same pair.
+                dualUrl = if (mergeOk) mergeUrl else mergeAndStoreLocal(ara, eng)
+            }
+            val tracks = ArrayList<Pair<String, String>>()
             when (mode) {
                 "ar" -> {
-                    if (ara != null) {
-                        subtitleCallback(SubtitleFile("العربية", ara))
-                        "sub:ar"
-                    } else "sub:no-match"
+                    if (ara != null) tracks.add("العربية" to ara)
+                    if (dualUrl != null) tracks.add("العربية + الإنجليزية" to dualUrl)
+                    if (eng != null) tracks.add("الإنجليزية" to eng)
                 }
                 "en" -> {
-                    if (eng != null) {
-                        subtitleCallback(SubtitleFile("English", eng))
-                        "sub:en"
-                    } else "sub:no-match"
+                    if (eng != null) tracks.add("الإنجليزية" to eng)
+                    if (dualUrl != null) tracks.add("العربية + الإنجليزية" to dualUrl)
+                    if (ara != null) tracks.add("العربية" to ara)
                 }
                 else -> {
-                    if (ara != null && eng != null) {
-                        // (1) Relay merge first — checked for a real
-                        // WEBVTT answer before it is emitted.
-                        val mergeUrl = StringBuilder("$relayBase/relay/mergesubs?eng=")
-                            .append(URLEncoder.encode(eng, "UTF-8"))
-                            .append("&ara=")
-                            .append(URLEncoder.encode(ara, "UTF-8"))
-                            .toString()
-                        val mergeOk = runCatching {
-                            val r = app.get(mergeUrl, headers = browserHeaders)
-                            r.code in 200..299 && r.text.contains("WEBVTT")
-                        }.getOrDefault(false)
-                        // The Arabic single is emitted alongside the
-                        // dual (Goojara v20), so the menu also offers
-                        // Arabic alone.
-                        subtitleCallback(SubtitleFile("العربية", ara))
-                        if (mergeOk) {
-                            subtitleCallback(SubtitleFile("العربية + الإنجليزية", mergeUrl))
-                            "sub:dual"
-                        } else {
-                            // (2) Local merge fallback for the same pair.
-                            val stored = mergeAndStoreLocal(ara, eng)
-                            if (stored != null) {
-                                subtitleCallback(SubtitleFile("العربية + الإنجليزية", stored))
-                                "sub:dual-local"
-                            } else {
-                                // Neither merge worked — singles only.
-                                subtitleCallback(SubtitleFile("English", eng))
-                                "sub:dual-fail"
-                            }
-                        }
-                    } else if (ara != null) {
-                        subtitleCallback(SubtitleFile("العربية", ara))
-                        "sub:ar-only"
-                    } else if (eng != null) {
-                        subtitleCallback(SubtitleFile("English", eng))
-                        "sub:en-only"
-                    } else "sub:no-match"
+                    if (dualUrl != null) tracks.add("العربية + الإنجليزية" to dualUrl)
+                    if (ara != null) tracks.add("العربية" to ara)
+                    if (eng != null) tracks.add("الإنجليزية" to eng)
                 }
             }
+            if (tracks.isEmpty()) return "sub:no-match"
+            for ((name, url) in tracks) subtitleCallback(SubtitleFile(name, url))
+            "sub:menu${tracks.size}"
         } catch (e: Exception) {
             "sub:err"
         }

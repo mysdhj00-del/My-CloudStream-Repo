@@ -183,7 +183,7 @@ import org.jsoup.nodes.Document
  * non-ASCII percent-encoding (site posters carry raw Arabic in
  * the filename). Trailer v3 rule untouched: Arabic-only titles
  * still get poster only, no YouTube query. DEBUG marker is now
- * "Horror v50·<lane>".
+ * "Horror v51·<lane>".
  *
  * RATING: CloudStream's card type has no rating slot in this app
  * version, so ratings ride the detail page: the plot line opens
@@ -277,9 +277,16 @@ class HorrorMoviesProvider : MainAPI() {
             "lar" -> if (page <= 1) base else base + "?page=$page"
             else -> base
         }
-        val doc = runCatching {
-            app.get(url, headers = browserHeaders).document
-        }.getOrNull() ?: return newHomePageResponse(emptyList(), false)
+        // v51: fail-fast home fetch — the lane fetch was an unbounded
+        // app.get, so ONE slow/hanging site (these six are all slow,
+        // ~4 s each, and one can hang for 30 s+) held the whole home
+        // even in parallel (parallel = slowest lane). 8 s cap per
+        // lane; a timed-out lane returns empty instead of blocking.
+        // Jsoup.parse(html, url) keeps the base URI so abs:href /
+        // abs:src still resolve.
+        val html = httpGetText(url, 8000, html = true)
+        val doc = html?.let { runCatching { Jsoup.parse(it, url) }.getOrNull() }
+            ?: return newHomePageResponse(emptyList(), false)
         val cards = when (lane) {
             "moviz", "eg", "myc", "lar", "top", "af" -> parseLaneCards(lane, doc)
             else -> emptyList()
@@ -1216,7 +1223,7 @@ class HorrorMoviesProvider : MainAPI() {
         }
         if (emitted == 0 && allowDebug) {
             emitDebug(
-                listOf("Horror v50·$lane") + diagExtra +
+                listOf("Horror v51·$lane") + diagExtra +
                     listOf("srv=${embeds.size}", "ext=$extOk",
                         "dig=$digOk", "relay=$relayOk", "t=${elapsed() / 1000}s"),
                 callback
@@ -1287,7 +1294,7 @@ class HorrorMoviesProvider : MainAPI() {
     ): Boolean {
         val res = runCatching { app.get(data, headers = browserHeaders) }.getOrNull()
         if (res == null) {
-            emitDebug(listOf("Horror v50·EgyBest", "page-fail"), callback)
+            emitDebug(listOf("Horror v51·EgyBest", "page-fail"), callback)
             return true
         }
         val text = res.text
@@ -1425,7 +1432,7 @@ class HorrorMoviesProvider : MainAPI() {
      * Titles with no Latin part (fully Arabic titles) cannot be
      * resolved by IMDb suggest and get no subtitle in v4.
      */
-    private fun httpGetText(url: String, timeoutMs: Int): String? {
+    private fun httpGetText(url: String, timeoutMs: Int, html: Boolean = false): String? {
         return runCatching {
             val conn = java.net.URL(url).openConnection()
                 as java.net.HttpURLConnection
@@ -1433,7 +1440,14 @@ class HorrorMoviesProvider : MainAPI() {
             conn.connectTimeout = timeoutMs
             conn.readTimeout = timeoutMs
             conn.setRequestProperty("User-Agent", browserUA)
-            conn.setRequestProperty("Accept", "application/json, text/plain, */*")
+            if (html) {
+                // v51: HTML lane fetch — send the browser Accept so
+                // the site returns its normal page, not a JSON error.
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                conn.setRequestProperty("Accept-Language", "ar-EG,ar;q=0.9,en-US;q=0.8,en;q=0.7")
+            } else {
+                conn.setRequestProperty("Accept", "application/json, text/plain, */*")
+            }
             val stream = if (conn.responseCode in 200..299) {
                 conn.inputStream
             } else {

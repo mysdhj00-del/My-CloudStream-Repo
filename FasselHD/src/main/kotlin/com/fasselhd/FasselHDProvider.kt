@@ -293,7 +293,15 @@ class FasselHDProvider : MainAPI() {
                 val cards = rowsToCards(arr(root, key), forceAnime = key == "anime")
                 for (c in cards) if (seen.add(c.url)) merged += c
             }
-            return newHomePageResponse(request.name, merged, false)
+            // v15: cap the merged home row at 30 cards. The 9 keys
+            // together are ~100+ cards in ONE row — the largest
+            // single row in the repo (Brestj/Horror/Wecima2 rows
+            // are ~20-30). v14 (sequential) did NOT fix the exit,
+            // so the burst was not the cause; the row itself is.
+            // The full catalogs still live in the 28 network
+            // sections below, so nothing is lost.
+            val capped = if (merged.size > 30) merged.take(30) else merged
+            return newHomePageResponse(request.name, capped, false)
         }
         val isAnimeNet = data.startsWith("neta:")
         val net = data.removePrefix("neta:").removePrefix("net:")

@@ -1,5 +1,5 @@
 // FasselHD CloudStream plugin module.
-version = 15
+version = 16
 
 android {
     namespace = "com.fasselhd"

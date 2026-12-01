@@ -365,11 +365,11 @@ class WeCima2Provider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // v9: the category page itself is the home source — and
-        // the row now carries the section's FULL catalog, not
-        // just page 1: pages are fetched until one adds zero NEW
-        // cards (the site clamps past-the-end pages to a repeated
-        // tail) or a 5-page cap (140 cards). Search stays only
+        // v9: the category page itself is the home source.
+        // v20 supersedes the v9 full-catalog fetch (5 pages /
+        // 140 cards per row): ONE page per section at home
+        // open — the 5-page row was the heaviest home load in
+        // the repo and exits the Box at open. Search stays only
         // as fallback, then feed, then DEBUG.
         try { warmUp() } catch (e: Exception) { }
         var items: List<SearchResponse> = emptyList()
@@ -380,11 +380,19 @@ class WeCima2Provider : MainAPI() {
         var fromCategory = false
         var outcome: SearchOutcome? = null
         var feedCount = 0
+        // v20: ONE page per section at home open (was 5 pages /
+        // 140 cards). Wecima2 already has sequentialMainPage and
+        // the Brestj-style return, so the remaining home-load
+        // weight is the per-section fetch itself: 5 pages × ~28
+        // cards = up to 140 cards in a single row. On the Box
+        // that row alone can exit the app at open. Page 1 only
+        // now; hasNext stays true when page 1 added cards, so
+        // pagination still fetches the next page on demand.
         run {
             val allCards = ArrayList<SearchResponse>()
             val seenUrls = HashSet<String>()
             var p = page
-            while (pagesFetched < 5) {
+            while (pagesFetched < 1) {
                 val pageUrl = if (p == 1) request.data else "${request.data}/page/$p"
                 val parsed = try {
                     app.get(pageUrl, headers = headers, interceptor = cloudflareKiller).document
@@ -402,7 +410,7 @@ class WeCima2Provider : MainAPI() {
                     }
                 }
                 if (added == 0) break
-                if (pagesFetched >= 5) {
+                if (pagesFetched >= 1) {
                     moreMayExist = true
                     break
                 }

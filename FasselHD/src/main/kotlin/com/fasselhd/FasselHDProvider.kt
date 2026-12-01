@@ -89,6 +89,13 @@ class FasselHDProvider : MainAPI() {
     @Volatile private var liveBase: String? = null
     @Volatile private var configBase: String? = null
     @Volatile private var configTried = false
+    // v17: circuit breaker — when the API is down/slow, the first
+    // failed fetch trips this for 60 s so the other 28 sections
+    // return empty instantly instead of each waiting out its own
+    // timeouts. Without it, 29 sections x 8 s x 3 bases is minutes
+    // of loading, which is the "takes a lot of time to load" he
+    // reported and the ANR that Android kills as an exit.
+    @Volatile private var apiDownUntilMs: Long = 0
 
     private val browserUA =
         "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
@@ -185,9 +192,14 @@ class FasselHDProvider : MainAPI() {
                 (text.startsWith("{") || text.startsWith("["))
             ) {
                 liveBase = base
+                apiDownUntilMs = 0
                 return text
             }
         }
+        // v17: all bases failed — trip the breaker for 60 s so the
+        // other sections return empty instantly instead of each
+        // waiting out their own timeouts.
+        apiDownUntilMs = System.currentTimeMillis() + 60_000
         return null
     }
 
@@ -283,6 +295,13 @@ class FasselHDProvider : MainAPI() {
     // ---------- MainAPI ----------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        // v17: circuit breaker — if the API just failed, return
+        // empty instantly instead of waiting out another fetch.
+        // (Replaces the first v17 draft, which returned empty
+        // always: that was a diagnostic only, not a fix.)
+        if (System.currentTimeMillis() < apiDownUntilMs) {
+            return newHomePageResponse(request.name, emptyList(), false)
+        }
         val data = request.data
         if (data == "home") {
             if (page > 1) return newHomePageResponse(request.name, emptyList(), false)

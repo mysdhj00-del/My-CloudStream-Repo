@@ -184,7 +184,7 @@ import org.jsoup.nodes.Document
  * non-ASCII percent-encoding (site posters carry raw Arabic in
  * the filename). Trailer v3 rule untouched: Arabic-only titles
  * still get poster only, no YouTube query. DEBUG marker is now
- * "Horror v15·<lane>".
+ * "Horror v48·<lane>".
  *
  * RATING: CloudStream's card type has no rating slot in this app
  * version, so ratings ride the detail page: the plot line opens
@@ -198,6 +198,11 @@ class HorrorMoviesProvider : MainAPI() {
     override val hasMainPage = true
     override val hasQuickSearch = false
     override val supportedTypes = setOf(TvType.Movie)
+    // v48: load the 6 home lanes ONE at a time, not all in parallel.
+    // The exit happens at addon open (home load) on the 2GB Box; a
+    // parallel burst of 6 fetches spikes memory/connections. The
+    // phone is unaffected (sequential is only slower, never wrong).
+    override var sequentialMainPage = true
 
     private val browserUA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -237,8 +242,14 @@ class HorrorMoviesProvider : MainAPI() {
     private fun movieCard(title: String, url: String, poster: String?): SearchResponse? {
         val name = cleanMovieTitle(title)
         if (name.isBlank() || url.isBlank()) return null
-        return newMovieSearchResponse(name, url, TvType.Movie) {
-            this.posterUrl = poster
+        // v48: percent-encode the card URL and poster (the v40 fix,
+        // re-applied — v47 is a literal v15 rollback and does NOT
+        // have it). A URL with raw non-ASCII (Arabic) is invalid;
+        // the phone's loader tolerates it, the TV app exits on it.
+        // encodeNonAsciiUrl is idempotent (ASCII/%XX untouched), so
+        // the eg lane's already-encoded poster is unaffected.
+        return newMovieSearchResponse(name, encodeNonAsciiUrl(url) ?: url, TvType.Movie) {
+            this.posterUrl = encodeNonAsciiUrl(poster)
         }
     }
 
@@ -1201,7 +1212,7 @@ class HorrorMoviesProvider : MainAPI() {
         }
         if (emitted == 0 && allowDebug) {
             emitDebug(
-                listOf("Horror v15·$lane") + diagExtra +
+                listOf("Horror v48·$lane") + diagExtra +
                     listOf("srv=${embeds.size}", "ext=$extOk",
                         "dig=$digOk", "relay=$relayOk", "t=${elapsed() / 1000}s"),
                 callback
@@ -1272,7 +1283,7 @@ class HorrorMoviesProvider : MainAPI() {
     ): Boolean {
         val res = runCatching { app.get(data, headers = browserHeaders) }.getOrNull()
         if (res == null) {
-            emitDebug(listOf("Horror v15·EgyBest", "page-fail"), callback)
+            emitDebug(listOf("Horror v48·EgyBest", "page-fail"), callback)
             return true
         }
         val text = res.text

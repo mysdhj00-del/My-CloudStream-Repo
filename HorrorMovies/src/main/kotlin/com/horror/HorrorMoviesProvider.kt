@@ -183,7 +183,7 @@ import org.jsoup.nodes.Document
  * non-ASCII percent-encoding (site posters carry raw Arabic in
  * the filename). Trailer v3 rule untouched: Arabic-only titles
  * still get poster only, no YouTube query. DEBUG marker is now
- * "Horror v49·<lane>".
+ * "Horror v50·<lane>".
  *
  * RATING: CloudStream's card type has no rating slot in this app
  * version, so ratings ride the detail page: the plot line opens
@@ -197,11 +197,14 @@ class HorrorMoviesProvider : MainAPI() {
     override val hasMainPage = true
     override val hasQuickSearch = false
     override val supportedTypes = setOf(TvType.Movie)
-    // v48: load the 6 home lanes ONE at a time, not all in parallel.
-    // The exit happens at addon open (home load) on the 2GB Box; a
-    // parallel burst of 6 fetches spikes memory/connections. The
-    // phone is unaffected (sequential is only slower, never wrong).
-    override var sequentialMainPage = true
+    // v50: back to PARALLEL loading (sequential was v48's guess
+    // and it is what makes the home SLOW — 6 lanes one after
+    // another, ~4 s each, ~25 s total. The exit was NEVER the
+    // parallel load: v48 (sequential) still exited, v49 (same
+    // sequential + the Brestj-style return) worked. The fix was
+    // the return pattern alone, so parallel is safe to restore
+    // and makes the home fast again.
+    override var sequentialMainPage = false
 
     private val browserUA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -1213,7 +1216,7 @@ class HorrorMoviesProvider : MainAPI() {
         }
         if (emitted == 0 && allowDebug) {
             emitDebug(
-                listOf("Horror v49·$lane") + diagExtra +
+                listOf("Horror v50·$lane") + diagExtra +
                     listOf("srv=${embeds.size}", "ext=$extOk",
                         "dig=$digOk", "relay=$relayOk", "t=${elapsed() / 1000}s"),
                 callback
@@ -1284,7 +1287,7 @@ class HorrorMoviesProvider : MainAPI() {
     ): Boolean {
         val res = runCatching { app.get(data, headers = browserHeaders) }.getOrNull()
         if (res == null) {
-            emitDebug(listOf("Horror v49·EgyBest", "page-fail"), callback)
+            emitDebug(listOf("Horror v50·EgyBest", "page-fail"), callback)
             return true
         }
         val text = res.text

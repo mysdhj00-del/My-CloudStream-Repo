@@ -168,16 +168,20 @@ class FasselHDProvider : MainAPI() {
         if (primaryApi !in bases) bases += primaryApi
         if (!configTried) {
             configTried = true
+            // v16: the config fetch is fail-fast too (was unbounded
+            // app.get — a hung watchit.tn stalls the first section).
             configBase = runCatching {
-                val cfg = app.get(configUrl, headers = browserHeaders).text
+                val cfg = httpGetText(configUrl, 8000) ?: ""
                 JSONObject(cfg).optString("backupApiUrlNoureddine").trim().trimEnd('/')
             }.getOrNull()?.ifBlank { null }
         }
         configBase?.let { if (it !in bases) bases += it }
+        // v16: fail-fast per base (was unbounded app.get — a hung
+        // kahitdgku stalls EVERY section, and 29 sections × an
+        // unbounded fetch is an ANR that Android kills as an exit).
         for (base in bases) {
-            val res = runCatching { app.get("$base/$path", headers = browserHeaders) }.getOrNull()
-            val text = res?.text
-            if (res != null && res.code == 200 && text != null &&
+            val text = httpGetText("$base/$path", 8000)
+            if (text != null &&
                 (text.startsWith("{") || text.startsWith("["))
             ) {
                 liveBase = base

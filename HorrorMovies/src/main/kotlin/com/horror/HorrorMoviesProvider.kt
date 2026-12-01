@@ -1,6 +1,5 @@
 package com.horror
 
-import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
@@ -184,7 +183,7 @@ import org.jsoup.nodes.Document
  * non-ASCII percent-encoding (site posters carry raw Arabic in
  * the filename). Trailer v3 rule untouched: Arabic-only titles
  * still get poster only, no YouTube query. DEBUG marker is now
- * "Horror v48·<lane>".
+ * "Horror v49·<lane>".
  *
  * RATING: CloudStream's card type has no rating slot in this app
  * version, so ratings ride the detail page: the plot line opens
@@ -317,10 +316,12 @@ class HorrorMoviesProvider : MainAPI() {
             else -> null
         }
         val hasNext = nextLink && (lastPage == null || page < lastPage)
-        return newHomePageResponse(
-            listOf(HomePageList(request.name, cards, isHorizontalImages = true)),
-            hasNext
-        )
+        // v49: return like Brestj (which works on the Box) — the
+        // single-list overload, no explicit HomePageList and NO
+        // isHorizontalImages flag. v48 proved the exit is not the
+        // URL encoding and not the parallel load, so the remaining
+        // difference in the home response itself is the suspect.
+        return newHomePageResponse(request.name, cards, hasNext = hasNext)
     }
 
     private fun parseLaneCards(lane: String, doc: Document): List<SearchResponse> {
@@ -1212,7 +1213,7 @@ class HorrorMoviesProvider : MainAPI() {
         }
         if (emitted == 0 && allowDebug) {
             emitDebug(
-                listOf("Horror v48·$lane") + diagExtra +
+                listOf("Horror v49·$lane") + diagExtra +
                     listOf("srv=${embeds.size}", "ext=$extOk",
                         "dig=$digOk", "relay=$relayOk", "t=${elapsed() / 1000}s"),
                 callback
@@ -1283,7 +1284,7 @@ class HorrorMoviesProvider : MainAPI() {
     ): Boolean {
         val res = runCatching { app.get(data, headers = browserHeaders) }.getOrNull()
         if (res == null) {
-            emitDebug(listOf("Horror v48·EgyBest", "page-fail"), callback)
+            emitDebug(listOf("Horror v49·EgyBest", "page-fail"), callback)
             return true
         }
         val text = res.text

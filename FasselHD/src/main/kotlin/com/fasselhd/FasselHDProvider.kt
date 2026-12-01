@@ -74,6 +74,13 @@ class FasselHDProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
     override val hasMainPage = true
     override val hasQuickSearch = false
+    // v14: load the 29 home sections ONE at a time, not all in
+    // parallel. The TV exit at addon open (HorrorMovies v48/v49
+    // lesson) is the home-load burst; FasselHD has 29 sections,
+    // the biggest parallel burst in the repo. The return already
+    // matches Brestj (single-list newHomePageResponse), so this
+    // is the only home-load change needed.
+    override var sequentialMainPage = true
 
     private val primaryApi = "https://kahitdgku.com/faselhd15/public/api"
     private val configUrl = "https://watchit.tn/api_urls.json"

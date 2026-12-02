@@ -3200,6 +3200,19 @@ class MovieBoxINProvider : MainAPI() {
         engAlts: List<String> = emptyList()
     ): String {
         if (ara == null && eng == null) return "en"
+        // v17 settings gear: mode "ar" / "en" emits only that
+        // side; "dual" (default) is the unchanged v16 behavior
+        // (dual first, then the singles, AI fallback included).
+        when (MovieBoxINSubs.mode) {
+            "ar" -> {
+                if (ara != null) subtitleCallback(SubtitleFile("العربية", ara))
+                return "ar"
+            }
+            "en" -> {
+                if (eng != null) subtitleCallback(SubtitleFile("الإنجليزية", eng))
+                return "en"
+            }
+        }
         // Candidate pairs in order: the primary pair first, then
         // one side swapped for its next candidate (max 3 pairs —
         // bounded work on a slow phone connection).

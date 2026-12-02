@@ -1,5 +1,5 @@
 // HorrorMovies CloudStream plugin module.
-version = 53
+version = 54
 
 android {
     namespace = "com.horror"

@@ -1049,8 +1049,13 @@ class HorrorMoviesProvider : MainAPI() {
         fun elapsed() = System.currentTimeMillis() - t0
         // Auto English subtitles first (settings switch, default ON).
         val (realData, subTitle, _) = parseSubData(data)
-        if (HorrorSubs.autoEnglish && subTitle.isNotBlank()) {
-            emitEnglishSub(subTitle, subtitleCallback)
+        // v54: the packed title is blank when the detail page had
+        // no og:title — fall back to the URL slug (it usually
+        // carries the movie name) so the OpenSubtitles lookup
+        // still runs and a subtitle attaches.
+        val subTitleForSub = subTitle.ifBlank { slugTitle(realData) }
+        if (HorrorSubs.autoEnglish && subTitleForSub.isNotBlank()) {
+            emitEnglishSub(subTitleForSub, subtitleCallback)
         }
         return when {
             realData.contains("moviz.land") -> loadLinksMoviz(realData, subtitleCallback, callback, ::elapsed)
@@ -1536,6 +1541,26 @@ class HorrorMoviesProvider : MainAPI() {
             runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault("")
         }.orEmpty()
         return Triple(real, title, "")
+    }
+
+    /** Title from the URL slug, for cards whose packed title is
+     * blank (og:title missing on the detail page): the slug
+     * usually carries the movie name ("the-conjuring-2013").
+     * Skips path filler ("watch", "servers") so the LaRos
+     * servers URL and the TopCinema "/watch/" URL still yield
+     * the movie slug. */
+    private fun slugTitle(url: String): String {
+        val path = runCatching {
+            java.net.URL(url).path
+        }.getOrNull() ?: url.substringBefore('?').substringBefore('#')
+        val seg = path.split('/')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "watch" && it != "servers" }
+            .lastOrNull() ?: return ""
+        val decoded = runCatching {
+            java.net.URLDecoder.decode(seg, "UTF-8")
+        }.getOrDefault(seg)
+        return cleanMovieTitle(decoded.replace('-', ' ').replace('_', ' '))
     }
     private fun httpPostForm(
         url: String,

@@ -57,6 +57,12 @@ import java.security.MessageDigest
  *    CI note: the first v10 run failed on a TRANSIENT JitPack 404
  *    for the recloudstream gradle plugin (POM resolves fine now);
  *    this commit re-triggers the build. Not a code failure.
+ *  - v11 (2026-12-05): «قوائمي» now follows FEplaylists
+ *    continuations (browsePlaylists) so ALL playlists show, and
+ *    opening a playlist passes auth=true to the VL browse — the
+ *    user's own (often private) playlists returned empty without
+ *    Cookie + SAPISIDHASH, so tapping one did nothing. History
+ *    (FEhistory) follows continuations too now.
  */
 class YouTubeProvider : MainAPI() {
     override var mainUrl = "https://www.youtube.com"
@@ -469,13 +475,10 @@ class YouTubeProvider : MainAPI() {
                 if (!YtAuth.signedIn()) {
                     newHomePageResponse(request.name, listOf(signinCard()), false)
                 } else {
-                    val resp = itube(
-                        "browse",
-                        JSONObject().put("browseId", "FEplaylists"),
-                        mweb = true,
-                        auth = true
-                    )
-                    val pls = collectPlaylists(resp)
+                    // v11 — follow FEplaylists continuations so ALL
+                    // of the account's playlists show, not just the
+                    // first page.
+                    val pls = browsePlaylists("FEplaylists", maxPages = 5, auth = true)
                     if (pls.isEmpty()) {
                         newHomePageResponse(request.name, listOf(signinCard()), false)
                     } else {
@@ -486,17 +489,13 @@ class YouTubeProvider : MainAPI() {
             // v10 — watch history (FEhistory, signed-in only).
             // Same auth transport as FEplaylists; the response
             // carries videoRenderer rows, so collectVideos.
+            // v11 — use browseVideos so history continuations are
+            // followed too (was a single page like FEplaylists).
             "hist" -> {
                 if (!YtAuth.signedIn()) {
                     newHomePageResponse(request.name, listOf(signinCard()), false)
                 } else {
-                    val resp = itube(
-                        "browse",
-                        JSONObject().put("browseId", "FEhistory"),
-                        mweb = true,
-                        auth = true
-                    )
-                    val vids = collectVideos(resp)
+                    val (vids, _) = browseVideos("FEhistory", maxPages = 5, auth = true)
                     if (vids.isEmpty()) {
                         newHomePageResponse(request.name, listOf(signinCard()), false)
                     } else {
@@ -611,6 +610,36 @@ class YouTubeProvider : MainAPI() {
             page++
         }
         return all.values.toList() to firstResp
+    }
+
+    /** v11 — playlists of a browse target, following continuations
+     * (same loop as browseVideos). FEplaylists was fetched as a
+     * single page, so users with more playlists than the first
+     * page never saw the rest. */
+    private fun browsePlaylists(
+        browseId: String,
+        maxPages: Int,
+        auth: Boolean = false
+    ): List<YtPlaylist> {
+        val all = LinkedHashMap<String, YtPlaylist>()
+        var token: String? = null
+        var page = 0
+        while (page < maxPages) {
+            val payload = JSONObject()
+            if (token == null) {
+                payload.put("browseId", browseId)
+            } else {
+                payload.put("continuation", token)
+            }
+            val resp = itube("browse", payload, mweb = true, auth = auth) ?: break
+            for (p in collectPlaylists(resp)) {
+                if (!all.containsKey(p.id)) all[p.id] = p
+            }
+            token = continuationOf(resp)
+            if (token == null) break
+            page++
+        }
+        return all.values.toList()
     }
 
     /** header.pageHeaderRenderer.pageTitle / hero image of a browse response. */
@@ -859,7 +888,10 @@ class YouTubeProvider : MainAPI() {
             url.contains("list=") -> {
                 val plId = Regex("""list=([A-Za-z0-9_-]+)""").find(url)
                     ?.groupValues?.get(1) ?: throw ErrorLoadingException("bad playlist url")
-                val (videos, firstResp) = browseVideos("VL$plId", maxPages = 10)
+                // v11 — pass auth=true: the user's own playlists are
+                // often private, and the VL browse without Cookie +
+                // SAPISIDHASH returns empty ("playlist empty").
+                val (videos, firstResp) = browseVideos("VL$plId", maxPages = 10, auth = true)
                 if (videos.isEmpty()) throw ErrorLoadingException("playlist empty")
                 val title = browseTitle(firstResp) ?: "قائمة تشغيل"
                 val hero = browseHero(firstResp) ?: videos.firstOrNull()?.thumb

@@ -54,6 +54,9 @@ import java.security.MessageDigest
  *    cookie on demand. The sign-in card URL is a real YouTube URL
  *    now — the old "ytube://signin" made Yumeiro open
  *    "https://www.youtube.com/ytube://signin" ("unknown url").
+ *    CI note: the first v10 run failed on a TRANSIENT JitPack 404
+ *    for the recloudstream gradle plugin (POM resolves fine now);
+ *    this commit re-triggers the build. Not a code failure.
  */
 class YouTubeProvider : MainAPI() {
     override var mainUrl = "https://www.youtube.com"

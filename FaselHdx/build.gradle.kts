@@ -1,5 +1,5 @@
 // FaselHdx CloudStream plugin module.
-version = 1
+version = 2
 
 android {
     namespace = "com.faselhdx"

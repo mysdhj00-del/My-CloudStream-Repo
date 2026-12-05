@@ -93,6 +93,19 @@ object YtAuthUi {
                 visibility = android.view.View.GONE
             }
             layout.addView(btnLogin)
+            // v10 — manual confirm: the WebView auto-capture in
+            // onPageFinished can miss the SAPISID cookie (race with
+            // the redirect), leaving the user "signed in" in the
+            // page but the addon still showing «سجّل دخولك».
+            // This button reads the WebView's live youtube.com
+            // cookie ON DEMAND and saves it when SAPISID is
+            // present, so the user taps it after the YouTube page
+            // loads instead of relying on the timing.
+            val btnConfirm = android.widget.Button(ctx).apply {
+                text = "تم تسجيل الدخول — احفظ الجلسة"
+                visibility = android.view.View.GONE
+            }
+            layout.addView(btnConfirm)
             val hint = TextView(ctx).apply {
                 text = "الصق الإيميل وكلمة السر في المربعات اللي فوق، ودوس «تسجيل الدخول» — الإضافة هتملّي صفحة جوجل وتدوس التالي بنفسها. الصفحة اللي تحت للعرض والتأكيد بس."
                 visibility = android.view.View.GONE
@@ -232,6 +245,28 @@ object YtAuthUi {
                 }
             }
 
+            btnConfirm.setOnClickListener {
+                val c = runCatching {
+                    CookieManager.getInstance()
+                        .getCookie("https://www.youtube.com") ?: ""
+                }.getOrDefault("")
+                if (c.contains("SAPISID")) {
+                    YtAuth.save(prefs, c)
+                    Toast.makeText(
+                        ctx, "تم تسجيل الدخول بنجاح ✓",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    runCatching { dialog.dismiss() }
+                } else {
+                    Toast.makeText(
+                        ctx,
+                        "لم يتم الدخول بعد — أكمل تسجيل الدخول في الصفحة " +
+                            "حتى تفتح يوتيوب بحسابك، ثم اضغط هذا الزر مجددًا",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+
             dialog.setOnShowListener {
                 dialog.window?.clearFlags(
                     WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
@@ -253,6 +288,7 @@ object YtAuthUi {
                         emailField.visibility = android.view.View.VISIBLE
                         passField.visibility = android.view.View.VISIBLE
                         btnLogin.visibility = android.view.View.VISIBLE
+                        btnConfirm.visibility = android.view.View.VISIBLE
                         hint.visibility = android.view.View.VISIBLE
                         wv.visibility = android.view.View.VISIBLE
                         dialog.window?.clearFlags(

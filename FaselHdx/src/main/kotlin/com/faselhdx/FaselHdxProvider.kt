@@ -29,6 +29,7 @@ import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
@@ -66,6 +67,28 @@ import org.jsoup.nodes.Element
  *    through CloudflareKiller (same pattern as EgyDead v26+ / CinaMana),
  *    and sequentialMainPage = true so a parallel section burst cannot
  *    fire several concurrent WebView solves.
+ *  - v2 (2026-12-05): on-device v1 DEBUG was "FaselHdx v1 | page=200 |
+ *    embeds=0 | scan=0" and the page "does not open directly, waits a
+ *    long time". Two fixes. (1) PLAYBACK: the v1 collector only took
+ *    iframes / data-embed-url / data-url+data-src with "/e/" or
+ *    "/embed", and it DROPPED every same-domain URL — so a player page
+ *    or a server button whose URL uses another path (/v/, /f/,
+ *    /watch, /player) or a different data attribute was invisible.
+ *    v2 widens the net: every data-* attribute, <script> blocks,
+ *    same-domain player pages (/player /embed /watch /play /server),
+ *    and known video hosts by name regardless of path. The exact
+ *    server markup is still unconfirmed from the sandbox (the raw
+ *    HTML cannot be fetched there — CF blocks every server-side
+ *    fetch; the live-browser read is still owed), so v2 also logs
+ *    the page structure in DEBUG (id=, srv=, dat=, scr=, same=) for
+ *    the next phone test to name the real shape. (2) SLOWNESS: the
+ *    CloudflareKiller was a per-provider lazy instance, so every
+ *    provider recreation wiped the WebView cookies (its init calls
+ *    removeAllCookies) and dropped the cached cf_clearance, forcing
+ *    a fresh WebView solve; v2 holds ONE killer in a companion
+ *    object (one clearance per app process). load() and loadLinks()
+ *    also fetched the same detail page twice; v2 caches the detail
+ *    text by URL and reuses it in loadLinks.
  *  - Every request carries an Android-Chrome header set.
  *  - No playable DEBUG/test link anywhere: the DEBUG source uses the
  *    unroutable 127.0.0.1 address (the player auto-advances to the next
@@ -81,7 +104,22 @@ class FaselHdxProvider : MainAPI() {
     override val hasQuickSearch = false
     override var sequentialMainPage = true
 
-    private val cloudflareKiller by lazy { CloudflareKiller() }
+    companion object {
+        // v2 — ONE CloudflareKiller per app process. The library's
+        // killer wipes ALL WebView cookies in its init and keeps the
+        // cf_clearance in an in-memory per-instance map, so a
+        // per-provider instance loses the clearance (and forces a
+        // fresh WebView solve) whenever the provider is recreated.
+        // A companion singleton solves once and reuses the ~10-min
+        // session for every fetch in the process.
+        private val cloudflareKiller by lazy { CloudflareKiller() }
+    }
+
+    // Detail page cache (v2): load() and loadLinks() used to fetch the
+    // SAME detail page twice; the second fetch reuses the text here
+    // (keyed by URL) so opening a title costs one fetch, not two.
+    private var cachedDetailUrl: String? = null
+    private var cachedDetailText: String? = null
 
     private val browserHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
@@ -465,7 +503,12 @@ class FaselHdxProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val document = app.get(url, headers = browserHeaders, interceptor = cloudflareKiller).document
+        // v2 — cache the detail text so loadLinks() reuses it instead
+        // of fetching the same page a second time.
+        val rawText = app.get(url, headers = browserHeaders, interceptor = cloudflareKiller).text
+        cachedDetailUrl = url
+        cachedDetailText = rawText
+        val document = Jsoup.parse(rawText, url)
         val rawTitle = document.selectFirst("meta[property=\"og:title\"]")?.attr("content")
             ?: document.title()
         val title = cleanTitle(rawTitle)
@@ -669,6 +712,57 @@ class FaselHdxProvider : MainAPI() {
         return emitted
     }
 
+    // v2 — embed recognition, widened after v1 found zero embeds.
+    // The v1 collector only accepted "/e/" or "/embed" paths and
+    // dropped every same-domain URL, so a player page or a server
+    // button on another path (or in another data attribute) was
+    // invisible. These helpers accept known video hosts by NAME
+    // regardless of path, plus player-shaped paths.
+    private val knownEmbedHosts = listOf(
+        "vidmoly", "mixdrop", "streamwish", "filemoon", "voe", "doodstream",
+        "streamtape", "vidhide", "uqload", "upstream", "vidsrc", "byse",
+        "hgcloud", "hglink", "streamhg", "earnvids", "vidcloud", "ok.ru",
+        "streamlare", "vidoza", "rapidvid", "vidtube", "updown"
+    )
+
+    private fun isKnownEmbedHost(u: String): Boolean {
+        val l = u.lowercase(java.util.Locale.ROOT)
+        return knownEmbedHosts.any { l.contains(it) }
+    }
+
+    private fun looksLikeEmbed(u: String): Boolean {
+        val l = u.lowercase(java.util.Locale.ROOT)
+        if (isKnownEmbedHost(l)) return true
+        return l.contains("/e/") || l.contains("/embed") || l.contains("/v/") ||
+            l.contains("/f/") || l.contains("/watch") || l.contains("/player") ||
+            l.contains("/play") || l.contains("/server")
+    }
+
+    /** A same-domain URL that is a player/embed page (not a detail or
+     * list page) — the dig stages fetch it and pull the real embed
+     * out of it. */
+    private fun isSameDomainPlayer(u: String): Boolean {
+        if (!u.startsWith(mainUrl)) return false
+        val l = u.lowercase(java.util.Locale.ROOT)
+        if (l.contains("/movies/") || l.contains("/series/") ||
+            l.contains("/episodes/") || l.contains("/anime/") ||
+            l.contains("/main") || l.contains("/page/")
+        ) return false
+        return l.contains("/player") || l.contains("/embed") ||
+            l.contains("/watch") || l.contains("/play") ||
+            l.contains("/server") || l.contains("/video")
+    }
+
+    private fun isJunkUrl(u: String): Boolean {
+        val l = u.lowercase(java.util.Locale.ROOT)
+        return l.contains("google") || l.contains("facebook") ||
+            l.contains("twitter") || l.contains("telegram") ||
+            l.contains("aglo") || l.contains(".js") || l.contains(".css") ||
+            l.contains(".png") || l.contains(".jpg") || l.contains(".jpeg") ||
+            l.contains(".webp") || l.contains(".gif") || l.contains(".svg") ||
+            l.contains(".ico")
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -676,59 +770,160 @@ class FaselHdxProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val diag = mutableListOf<String>()
-        val res = runCatching {
-            app.get(data, headers = browserHeaders, referer = mainUrl, interceptor = cloudflareKiller)
-        }.getOrNull()
-        diag += "page=${res?.code ?: "err"}"
+        // v2 — reuse the detail text load() already fetched (same URL);
+        // fetch only when the cache misses (e.g. a direct play tap).
+        val pageText: String?
+        val pageCode: Int
+        if (data == cachedDetailUrl && cachedDetailText != null) {
+            pageText = cachedDetailText
+            pageCode = 200
+            diag += "cache=hit"
+        } else {
+            val res = runCatching {
+                app.get(data, headers = browserHeaders, referer = mainUrl, interceptor = cloudflareKiller)
+            }.getOrNull()
+            pageCode = res?.code ?: 0
+            pageText = res?.text
+            if (pageCode == 200 && pageText != null) {
+                cachedDetailUrl = data
+                cachedDetailText = pageText
+            }
+            diag += "cache=miss"
+        }
+        diag += "page=$pageCode"
+
+        // Numeric record id ("رقم الفيلم: #134795" / "رقم المسلسل: #N")
+        // — the key any AJAX/API server lookup would need. Logged so
+        // the next phone DEBUG names it even if the servers stay hidden.
+        val recordId = pageText?.let {
+            Regex("""رقم (?:الفيلم|المسلسل)\s*:\s*#(\d+)""").find(it)?.groupValues?.get(1)
+        }
+        if (recordId != null) diag += "id=$recordId"
 
         val candidates = LinkedHashSet<String>()
-        if (res != null && res.code == 200) {
-            val document = res.document
-            // Server buttons carry the embed URL in a data attribute.
-            document.select("[data-embed-url]").forEach {
-                val u = it.attr("data-embed-url").trim()
-                if (u.startsWith("http") && !u.startsWith(mainUrl)) candidates += fixUrl(u)
+        var dataAttrCount = 0
+        var scriptCount = 0
+        var sameCount = 0
+        var serverSectionCount = 0
+        if (pageCode == 200 && pageText != null) {
+            val document = Jsoup.parse(pageText, data)
+            // How many controls sit under the "سيرفرات المشاهدة" heading?
+            // (v1 could not see them at all; this count says whether the
+            // section exists in the HTML and how many servers it holds.)
+            runCatching {
+                val heads = document.select("*:containsOwn(سيرفرات المشاهدة)")
+                val head = heads.lastOrNull()
+                val section = head?.parent() ?: head
+                if (section != null) {
+                    serverSectionCount = section.select("button, a, li, iframe, [data-url], [data-embed-url], [data-src], [onclick]").size
+                }
             }
-            document.select("[data-url]").forEach {
-                val u = it.attr("data-url").trim()
-                if (u.startsWith("http") && !u.startsWith(mainUrl) &&
-                    (u.contains("/e/") || u.contains("/embed"))
-                ) candidates += fixUrl(u)
+            diag += "srv=$serverSectionCount"
+            // EVERY data-* attribute on every element: the server URL
+            // may live in data-server / data-link / data-href /
+            // data-video / data-source / data-embed, not just the three
+            // v1 checked. Accept known hosts or player-shaped paths.
+            document.allElements.forEach { el ->
+                el.attributes().forEach { attr ->
+                    if (!attr.key.startsWith("data-")) return@forEach
+                    val u = attr.value.trim()
+                    if (!u.startsWith("http")) return@forEach
+                    if (isJunkUrl(u)) return@forEach
+                    if (u.startsWith(mainUrl)) {
+                        if (isSameDomainPlayer(u)) {
+                            candidates += fixUrl(u)
+                            sameCount++
+                        }
+                        return@forEach
+                    }
+                    if (looksLikeEmbed(u)) {
+                        candidates += fixUrl(u)
+                        dataAttrCount++
+                    }
+                }
             }
-            document.select("[data-src]").forEach {
-                val u = it.attr("data-src").trim()
-                if (u.startsWith("http") && !u.startsWith(mainUrl) &&
-                    (u.contains("/e/") || u.contains("/embed"))
-                ) candidates += fixUrl(u)
-            }
+            diag += "dat=$dataAttrCount"
+            // Iframes: any src, including a same-domain player page
+            // (the dig stages resolve it); only trackers excluded.
             document.select("iframe[src]").forEach {
                 val src = it.attr("src").trim()
-                if (src.startsWith("http") && !src.contains(mainUrl)) candidates += fixUrl(src)
+                if (!src.startsWith("http") || isJunkUrl(src)) return@forEach
+                if (src.startsWith(mainUrl)) {
+                    if (isSameDomainPlayer(src)) {
+                        candidates += fixUrl(src)
+                        sameCount++
+                    }
+                    return@forEach
+                }
+                candidates += fixUrl(src)
             }
+            // Anchors: known host or player-shaped path (same-domain
+            // player pages included).
             document.select("a[href]").forEach {
                 val href = it.attr("href").trim()
-                if (href.startsWith("http") && !href.startsWith(mainUrl) &&
-                    (href.contains("/e/") || href.contains("/embed"))
-                ) candidates += fixUrl(href)
+                if (!href.startsWith("http") || isJunkUrl(href)) return@forEach
+                if (href.startsWith(mainUrl)) {
+                    if (isSameDomainPlayer(href)) {
+                        candidates += fixUrl(href)
+                        sameCount++
+                    }
+                    return@forEach
+                }
+                if (looksLikeEmbed(href)) candidates += fixUrl(href)
             }
             // Server buttons that open the player via onclick.
             document.select("[onclick]").forEach {
                 val on = it.attr("onclick")
                 Regex("""https?://[^\s"'<>\\]+""").findAll(on).forEach { m ->
                     val u = m.value
-                    if (!u.startsWith(mainUrl) && (u.contains("/e/") || u.contains("/embed"))) {
+                    if (isJunkUrl(u)) return@forEach
+                    if (u.startsWith(mainUrl)) {
+                        if (isSameDomainPlayer(u)) {
+                            candidates += fixUrl(u)
+                            sameCount++
+                        }
+                        return@forEach
+                    }
+                    if (looksLikeEmbed(u)) candidates += fixUrl(u)
+                }
+            }
+            // <script> blocks: the server list may be embedded as JSON
+            // or as iframe srcs in JS strings (invisible to the DOM
+            // passes above).
+            document.select("script").forEach { sc ->
+                val js = sc.data()
+                if (js.isBlank()) return@forEach
+                Regex("""https?://[^\s"'<>\\]+""").findAll(js).forEach { m ->
+                    val u = m.value
+                    if (isJunkUrl(u)) return@forEach
+                    if (u.startsWith(mainUrl)) {
+                        if (isSameDomainPlayer(u)) {
+                            candidates += fixUrl(u)
+                            sameCount++
+                        }
+                        return@forEach
+                    }
+                    if (looksLikeEmbed(u)) {
                         candidates += fixUrl(u)
+                        scriptCount++
                     }
                 }
             }
-            // The server list is also rendered as raw URLs in the page body.
-            Regex("""https?://[^\s"'<>\\]+""").findAll(res.text).forEach { m ->
+            diag += "scr=$scriptCount"
+            // Raw URLs in the page body (known host or player-shaped).
+            Regex("""https?://[^\s"'<>\\]+""").findAll(pageText).forEach { m ->
                 val u = m.value
-                if (!u.startsWith(mainUrl) && (u.contains("/e/") || u.contains("/embed")) &&
-                    !u.contains("google") && !u.contains("facebook") && !u.contains("aglo") &&
-                    !u.contains(".js") && !u.contains(".css") && !u.contains(".png") && !u.contains(".jpg")
-                ) candidates += fixUrl(u)
+                if (isJunkUrl(u)) return@forEach
+                if (u.startsWith(mainUrl)) {
+                    if (isSameDomainPlayer(u)) {
+                        candidates += fixUrl(u)
+                        sameCount++
+                    }
+                    return@forEach
+                }
+                if (looksLikeEmbed(u)) candidates += fixUrl(u)
             }
+            diag += "same=$sameCount"
         }
         diag += "embeds=${candidates.size}"
 
@@ -784,7 +979,7 @@ class FaselHdxProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     name,
-                    "DEBUG FaselHdx v1 | " + diag.joinToString(" | "),
+                    "DEBUG FaselHdx v2 | " + diag.joinToString(" | "),
                     "https://127.0.0.1/faselhdx-debug.m3u8",
                     ExtractorLinkType.M3U8
                 ) {

@@ -47,6 +47,13 @@ import java.security.MessageDigest
  *    authenticated InnerTube calls then carry Cookie + SAPISIDHASH
  *    and «قوائمي» lists the account's own playlists (FEplaylists).
  *    The password never touches this code.
+ *  - v10 (2026-12-05): «سجل المشاهدة» section (FEhistory, signed-in
+ *    only). Sign-in fix: the WebView auto-capture in onPageFinished
+ *    can miss the SAPISID cookie, so the settings dialog now has a
+ *    «تم تسجيل الدخول — احفظ الجلسة» button that reads the live
+ *    cookie on demand. The sign-in card URL is a real YouTube URL
+ *    now — the old "ytube://signin" made Yumeiro open
+ *    "https://www.youtube.com/ytube://signin" ("unknown url").
  */
 class YouTubeProvider : MainAPI() {
     override var mainUrl = "https://www.youtube.com"
@@ -74,6 +81,7 @@ class YouTubeProvider : MainAPI() {
 
     override val mainPage = mainPageOf(
         "mine" to "قوائمي",
+        "hist" to "سجل المشاهدة",
         "spot" to "قوائم تشغيل القنوات",
         "pls" to "قوائم تشغيل أغاني",
         "trend" to "أغاني رائجة"
@@ -433,9 +441,14 @@ class YouTubeProvider : MainAPI() {
         }
 
     private fun signinCard(): SearchResponse =
+        // v10 — the old "ytube://signin" fake URL made Yumeiro
+        // open "https://www.youtube.com/ytube://signin" as a web
+        // page ("unknown url"). Use a REAL YouTube URL so the
+        // host opens a real page; load() below still shows the
+        // sign-in instructions for it.
         newMovieSearchResponse(
             "🔐 سجّل دخولك من إعدادات الإضافة",
-            "ytube://signin",
+            "https://www.youtube.com/feed/playlists",
             TvType.Movie
         ) {}
 
@@ -464,6 +477,29 @@ class YouTubeProvider : MainAPI() {
                         newHomePageResponse(request.name, listOf(signinCard()), false)
                     } else {
                         newHomePageResponse(request.name, pls.map { playlistCard(it) }, false)
+                    }
+                }
+            }
+            // v10 — watch history (FEhistory, signed-in only).
+            // Same auth transport as FEplaylists; the response
+            // carries videoRenderer rows, so collectVideos.
+            "hist" -> {
+                if (!YtAuth.signedIn()) {
+                    newHomePageResponse(request.name, listOf(signinCard()), false)
+                } else {
+                    val resp = itube(
+                        "browse",
+                        JSONObject().put("browseId", "FEhistory"),
+                        mweb = true,
+                        auth = true
+                    )
+                    val vids = collectVideos(resp)
+                    if (vids.isEmpty()) {
+                        newHomePageResponse(request.name, listOf(signinCard()), false)
+                    } else {
+                        newHomePageResponse(
+                            request.name, vids.map { videoCard(it) }, false
+                        )
                     }
                 }
             }
@@ -781,7 +817,8 @@ class YouTubeProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse {
         return when {
-            url.startsWith("ytube://signin") -> newMovieLoadResponse(
+            url.startsWith("ytube://signin") ||
+                url.contains("/feed/playlists") -> newMovieLoadResponse(
                 "تسجيل الدخول إلى يوتيوب",
                 url,
                 TvType.Movie,

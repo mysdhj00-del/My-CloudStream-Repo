@@ -89,6 +89,34 @@ import org.jsoup.nodes.Element
  *    object (one clearance per app process). load() and loadLinks()
  *    also fetched the same detail page twice; v2 caches the detail
  *    text by URL and reuses it in loadLinks.
+ *  - v3 (2026-12-06): REGRESSION — v2 installed and the addon does
+ *    NOT open on the TV or the phone (v1's phone detail page DID
+ *    load, page=200); the TV shows "Timed out waiting for 120000
+ *    ms". Read the library CloudflareKiller + WebViewResolver source
+ *    (recloudstream/cloudstream master, confirmed against the local
+ *    stub jar) — the hang mechanism: (a) the WebView Turnstile solve
+ *    waits up to the library's 60s timeout for a cf_clearance that
+ *    never arrives in a background WebView (the cloud browser did
+ *    11 verify-then-reset rounds on this site and never passed), so
+ *    ONE challenged fetch can burn 60s; five sequential home
+ *    sections burn ~300s, past the app's 120s HTTP timeout — the
+ *    home never opens. (b) savedCookies is per-instance and, once a
+ *    host entry is set, intercept replays it FOREVER without ever
+ *    re-validating the response or re-solving — and
+ *    trySolveWithSavedCookies saves ANY CookieManager string
+ *    containing "cf_clearance", including a stale one from a partial
+ *    attempt — so a bad clearance poisons the instance permanently.
+ *    v1's per-provider instance was discarded on provider
+ *    recreation (a fresh solve chance); v2's process singleton
+ *    keeps the bad state forever. FIX: the killer stays shared but
+ *    RECOVERABLE — one instance, discarded (fresh one created) the
+ *    moment a solve fails or a replayed clearance answers 403/503,
+ *    plus a 60s solve cooldown (plain fetches only) so one stuck
+ *    solve cannot poison the home load; every fetch goes through a
+ *    bounded OkHttp client (callTimeout 25s, well under the app's
+ *    120s) — plain first, the killer only on a real CF challenge,
+ *    straight through it when it already holds the host's clearance.
+ *    The v2 widened collector and the detail-text cache are kept.
  *  - Every request carries an Android-Chrome header set.
  *  - No playable DEBUG/test link anywhere: the DEBUG source uses the
  *    unroutable 127.0.0.1 address (the player auto-advances to the next
@@ -105,14 +133,72 @@ class FaselHdxProvider : MainAPI() {
     override var sequentialMainPage = true
 
     companion object {
-        // v2 — ONE CloudflareKiller per app process. The library's
-        // killer wipes ALL WebView cookies in its init and keeps the
-        // cf_clearance in an in-memory per-instance map, so a
-        // per-provider instance loses the clearance (and forces a
-        // fresh WebView solve) whenever the provider is recreated.
-        // A companion singleton solves once and reuses the ~10-min
-        // session for every fetch in the process.
-        private val cloudflareKiller by lazy { CloudflareKiller() }
+        // v3 — ONE RECOVERABLE CloudflareKiller per app process.
+        // The library's killer keeps cf_clearance in a per-instance
+        // in-memory map and, once a host entry is set, replays it
+        // FOREVER without re-validating or re-solving — so a stale
+        // clearance poisons the instance permanently, and a solve
+        // that never completes (Turnstile in a background WebView)
+        // burns up to the library's 60s per challenged fetch. v2's
+        // plain companion singleton therefore stayed stuck; v3
+        // discards it the moment a solve fails or a replayed
+        // clearance answers 403/503, so the next attempt creates a
+        // FRESH one — recoverability, not a fresh killer per request
+        // (no solve storm: a failed solve also starts a 60s
+        // cooldown during which fetches go plain-only).
+        private val killerLock = Any()
+        @Volatile private var killer: CloudflareKiller? = null
+        @Volatile private var killerClient: okhttp3.OkHttpClient? = null
+        @Volatile private var solveBlockedUntilMs: Long = 0L
+
+        // Hard bound per fetch, well under the app's 120s HTTP
+        // timeout: one solve attempt may never hang a request.
+        private const val FETCH_TIMEOUT_SEC = 25L
+        // After a failed solve, no new solve for 60s.
+        private const val SOLVE_COOLDOWN_MS = 60_000L
+
+        private val plainClient: okhttp3.OkHttpClient by lazy {
+            okhttp3.OkHttpClient.Builder()
+                .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(FETCH_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS)
+                .callTimeout(FETCH_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+        }
+
+        private fun getKillerClient(): okhttp3.OkHttpClient {
+            var c = killerClient
+            if (c == null) {
+                synchronized(killerLock) {
+                    c = killerClient ?: run {
+                        val k = CloudflareKiller()
+                        killer = k
+                        okhttp3.OkHttpClient.Builder()
+                            .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                            .readTimeout(FETCH_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS)
+                            .callTimeout(FETCH_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS)
+                            .addInterceptor(k)
+                            .build()
+                            .also { killerClient = it }
+                    }
+                }
+            }
+            return c!!
+        }
+
+        /** Discard the current killer (and its client) so the next
+         *  attempt creates a FRESH one. */
+        private fun resetKiller() {
+            synchronized(killerLock) {
+                killer = null
+                killerClient = null
+            }
+        }
+
+        /** A solve failed: discard the killer and start the cooldown. */
+        private fun noteSolveFailed() {
+            resetKiller()
+            solveBlockedUntilMs = System.currentTimeMillis() + SOLVE_COOLDOWN_MS
+        }
     }
 
     // Detail page cache (v2): load() and loadLinks() used to fetch the
@@ -132,6 +218,92 @@ class FaselHdxProvider : MainAPI() {
     )
 
     private val relayBase = "https://egydead-stremio.onrender.com"
+
+    // ---------- bounded fetch (v3) ----------
+
+    /** One fetch result. `via` names the path taken, for the DEBUG
+     *  line: plain (no challenge), cookie (killer replayed a saved
+     *  clearance), solved (one bounded solve), stale (replayed
+     *  clearance answered 403/503), cool (solve cooldown, plain
+     *  only). */
+    private data class FetchResult(val code: Int, val text: String?, val via: String)
+
+    /** A single bounded OkHttp call (25s wall clock, including any
+     *  WebView solve inside the interceptor). Blocking execute, the
+     *  same pattern Wecima2 uses for its search client. */
+    private fun rawFetch(
+        client: okhttp3.OkHttpClient,
+        url: String,
+        referer: String?
+    ): FetchResult {
+        val req = okhttp3.Request.Builder()
+            .url(url)
+            .apply {
+                browserHeaders.forEach { (k, v) -> header(k, v) }
+                if (referer != null) header("Referer", referer)
+            }
+            .build()
+        client.newCall(req).execute().use { res ->
+            return FetchResult(res.code, res.body?.string(), "")
+        }
+    }
+
+    private fun isCfChallenge(code: Int, text: String?): Boolean {
+        if (code != 403 && code != 503) return false
+        val t = text.orEmpty()
+        return t.contains("Just a moment", ignoreCase = true) ||
+            t.contains("challenges.cloudflare.com", ignoreCase = true) ||
+            t.contains("cf-chl", ignoreCase = true) ||
+            t.contains("Attention Required", ignoreCase = true) ||
+            t.contains("cf_clearance", ignoreCase = true)
+    }
+
+    /**
+     * v3 — EVERY site fetch goes through here.
+     *  1. The current killer already holds this host's clearance:
+     *     replay it straight through (no solve, no plain probe). A
+     *     403/503 answer means the clearance went stale — the
+     *     library never re-solves once savedCookies is set, so the
+     *     killer is discarded here and the next fetch solves fresh.
+     *  2. Solve cooldown (a solve failed recently): plain fetch
+     *     only, fast — one stuck solve cannot poison the home load.
+     *  3. Plain first: many responses arrive with no challenge at
+     *     all, so no solve is spent. Only a real CF challenge
+     *     triggers ONE bounded (25s) solve attempt.
+     *  4. A failed solve discards the killer and starts the
+     *     cooldown; the caller gets null and fails fast instead of
+     *     hanging the request.
+     * Returns null only on a transport error/timeout or a failed
+     * solve; any HTTP answer (including a plain 404) is returned.
+     */
+    private fun fetchPage(url: String, referer: String? = null): FetchResult? {
+        val host = runCatching { java.net.URI(url).host }.getOrNull()
+        val k = killer
+        if (host != null && k != null && k.savedCookies.containsKey(host)) {
+            val r = runCatching { rawFetch(getKillerClient(), url, referer) }.getOrNull()
+            if (r == null) {
+                noteSolveFailed()
+                return null
+            }
+            if (r.code == 403 || r.code == 503) {
+                noteSolveFailed()
+                return r.copy(via = "stale")
+            }
+            return r.copy(via = "cookie")
+        }
+        if (System.currentTimeMillis() < solveBlockedUntilMs) {
+            return runCatching { rawFetch(plainClient, url, referer) }.getOrNull()
+                ?.copy(via = "cool")
+        }
+        val plain = runCatching { rawFetch(plainClient, url, referer) }.getOrNull()
+            ?: return null
+        if (plain.code == 200) return plain.copy(via = "plain")
+        if (!isCfChallenge(plain.code, plain.text)) return plain.copy(via = "plain")
+        val solved = runCatching { rawFetch(getKillerClient(), url, referer) }.getOrNull()
+        if (solved?.code == 200) return solved.copy(via = "solved")
+        noteSolveFailed()
+        return null
+    }
 
     // Sections mirror the site's own list pages.
     override val mainPage = mainPageOf(
@@ -346,7 +518,11 @@ class FaselHdxProvider : MainAPI() {
         // WordPress pagination: /movies/page/2/ (verified live).
         val base = request.data.trimEnd('/')
         val url = if (page <= 1) request.data else "$base/page/$page/"
-        val document = app.get(url, headers = browserHeaders, interceptor = cloudflareKiller).document
+        // v3 — bounded fetch: a failed section fails fast (empty
+        // row) instead of hanging the home on a stuck CF solve.
+        val text = fetchPage(url)?.takeIf { it.code == 200 }?.text
+            ?: return newHomePageResponse(request.name, emptyList(), hasNext = false)
+        val document = Jsoup.parse(text, url)
         val items = document.parseCards()
         val seen = seenBySection.getOrPut(request.data) { HashSet() }
         val seenSeries = seenSeriesBySection.getOrPut(request.data) { HashSet() }
@@ -369,7 +545,8 @@ class FaselHdxProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val url = mainUrl + "/?s=" + java.net.URLEncoder.encode(query, "UTF-8")
-        return app.get(url, headers = browserHeaders, interceptor = cloudflareKiller).document.parseCards()
+        val text = fetchPage(url)?.takeIf { it.code == 200 }?.text ?: return emptyList()
+        return Jsoup.parse(text, url).parseCards()
     }
 
     private val trailerHeaders = mapOf(
@@ -504,8 +681,9 @@ class FaselHdxProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse {
         // v2 — cache the detail text so loadLinks() reuses it instead
-        // of fetching the same page a second time.
-        val rawText = app.get(url, headers = browserHeaders, interceptor = cloudflareKiller).text
+        // of fetching the same page a second time. v3 — bounded fetch.
+        val rawText = fetchPage(url)?.takeIf { it.code == 200 }?.text
+            ?: throw ErrorLoadingException("No page")
         cachedDetailUrl = url
         cachedDetailText = rawText
         val document = Jsoup.parse(rawText, url)
@@ -666,9 +844,7 @@ class FaselHdxProvider : MainAPI() {
         data: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val text = runCatching {
-            app.get(embed, headers = browserHeaders, referer = data, interceptor = cloudflareKiller).text
-        }.getOrNull() ?: return false
+        val text = fetchPage(embed, data)?.takeIf { it.code == 200 }?.text ?: return false
         val direct = extractDirect(text)
             ?: unpackPackedJs(text).firstNotNullOfOrNull { extractDirect(it) }
             ?: return false
@@ -779,16 +955,15 @@ class FaselHdxProvider : MainAPI() {
             pageCode = 200
             diag += "cache=hit"
         } else {
-            val res = runCatching {
-                app.get(data, headers = browserHeaders, referer = mainUrl, interceptor = cloudflareKiller)
-            }.getOrNull()
-            pageCode = res?.code ?: 0
-            pageText = res?.text
+            val fetched = fetchPage(data, mainUrl)
+            pageCode = fetched?.code ?: 0
+            pageText = fetched?.text
             if (pageCode == 200 && pageText != null) {
                 cachedDetailUrl = data
                 cachedDetailText = pageText
             }
             diag += "cache=miss"
+            if (fetched != null) diag += "cf=${fetched.via}"
         }
         diag += "page=$pageCode"
 
@@ -979,7 +1154,7 @@ class FaselHdxProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     name,
-                    "DEBUG FaselHdx v2 | " + diag.joinToString(" | "),
+                    "DEBUG FaselHdx v3 | " + diag.joinToString(" | "),
                     "https://127.0.0.1/faselhdx-debug.m3u8",
                     ExtractorLinkType.M3U8
                 ) {

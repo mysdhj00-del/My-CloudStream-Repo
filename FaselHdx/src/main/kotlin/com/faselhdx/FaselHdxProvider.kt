@@ -116,6 +116,8 @@ import org.jsoup.nodes.Element
  *    bounded OkHttp client (callTimeout 25s, well under the app's
  *    120s) — plain first, the killer only on a real CF challenge,
  *    straight through it when it already holds the host's clearance.
+ *    (CI re-trigger: the first v3 run died on a transient JitPack
+ *    404 for the gradle plugin POM, before any code compiled.)
  *    The v2 widened collector and the detail-text cache are kept.
  *  - Every request carries an Android-Chrome header set.
  *  - No playable DEBUG/test link anywhere: the DEBUG source uses the

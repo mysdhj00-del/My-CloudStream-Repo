@@ -10,7 +10,6 @@ import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
-import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TrailerData
@@ -37,8 +36,63 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * FaselHdx v6 — INSTALL FIX (2026-12-07). v5 would not install in
- * Yumeiro: a warning triangle at install, i.e. the dex failed to
+ * FaselHdx v7 — INSTALL FIX, second attempt (2026-12-07).
+ * The v6 hypothesis was WRONG, stated plainly: v6 removed
+ * WebViewResolver / M3u8Helper / requestCreator / getCookieHeaders
+ * because no working addon referenced them — but all four EXIST
+ * in the host (verified against the real CloudStream 4.9.1 dex),
+ * so removing them changed nothing and v6 showed the SAME
+ * warning triangle. Decisive new evidence (his screenshot,
+ * 2026-12-07 00:58): the host is CloudStream on his phone, and
+ * the dialog is ErrorLoadingException "Unable to load plugin
+ * FaselHdx" from AndroidRepositoryManager.kt:235 — that file
+ * exists only from CloudStream 4.9.0, and line 235 is the
+ * `throw` right after `PluginManager.loadPlugin(...)` returns
+ * false (read from the real source, master + v4.9.0 + v4.9.1,
+ * byte-identical). loadPlugin returns false when the manifest
+ * is missing/unparseable, the plugin class fails to load or
+ * instantiate, or load() throws — and the real cause is
+ * swallowed (only logged, never shown). A full dex audit of
+ * v6 against the real CloudStream 4.9.1 dex finds ZERO missing
+ * references, so no single missing API explains it. v7
+ * therefore shrinks the load chain to EXACTLY the APIs the
+ * addons that load on his device reference (HorrorMovies v54,
+ * MovieBoxIN v17, EgyDead v30, Brestj, CinaMana, FasselHD,
+ * Goojara — each verified by reading its shipped dex, not by
+ * assumption) and makes load() throw-proof:
+ *  - setPosterHeaders (x3) REMOVED — posters load without
+ *    custom headers (no working addon sets them); the
+ *    posterCookieHeaders helper is deleted too. NOTE: the v6
+ *    comment claimed setPosterHeaders was removed — it was
+ *    NOT (three calls survived in v6); v7 really removes them.
+ *  - SearchQuality + MovieSearchResponse.setQuality REMOVED —
+ *    no card quality badge (no working addon sets one); the
+ *    searchQualityFromString helper and the import are gone.
+ *  - Episode.getData() REMOVED from the episode dedup — dedup
+ *    is now Pair(season, episode) (getSeason/getEpisode are
+ *    referenced by five working addons).
+ *  - JSONObject.optString(String, String) -> optString(String)
+ *    (the single-arg form every working addon uses).
+ *  - jsoup Elements.* convenience calls (attr/first/isEmpty/
+ *    text on a select() result) -> Element-level access
+ *    (firstOrNull()?.attr/text, map-join for the synopsis,
+ *    firstOrNull() == null for the empty check) — the form the
+ *    working addons use.
+ *  - Plugin.load() wraps provider construction + registration
+ *    in runCatching (logged via android.util.Log) so a failure
+ *    there can no longer kill the whole plugin load.
+ *  - NOT reintroduced: WebViewResolver / M3u8Helper /
+ *    requestCreator / getCookieHeaders.
+ * Kept: .biz base URL + .downloadLinks POST fast path +
+ * Brestj merges + recoverable killer + session persistence +
+ * TV/phone split + Trailer v4 + the merged DEBUG line.
+ * If v7 still shows the triangle, the next step is his
+ * CloudStream version (update to 4.8.0+ / 4.9.1) or the full
+ * "caused by" chain from the error dialog (logcat only).
+ *
+ * FaselHdx v6 — INSTALL FIX (2026-12-07), hypothesis now known
+ * WRONG (see v7 note above). v5 would not install in Yumeiro: a
+ * warning triangle at install, i.e. the dex failed to
  * load/verify. Cause, proven by dex comparison: v5 was the FIRST
  * addon in this repo to reference WebViewResolver, M3u8Helper,
  * CloudflareKiller.getCookieHeaders and nicehttp requestCreator —
@@ -50,8 +104,8 @@ import org.jsoup.nodes.Element
  * built from OLDER source (mainUrl faselhd.cloud, iframe +
  * loadExtractor only) and contains none of those classes. v6
  * removes every unproven reference: no WebViewResolver /
- * M3u8Helper / requestCreator / getCookieHeaders / setDuration /
- * setPosterHeaders. The iframe path now fetches the iframe page
+ * M3u8Helper / requestCreator / getCookieHeaders / setDuration.
+ * The iframe path now fetches the iframe page
  * and emits direct .m3u8/.mp4 links as plain ExtractorLinks,
  * plus loadExtractor on the iframe URL (the shipped working
  * addon's path). Poster headers are built by hand from the saved
@@ -307,19 +361,6 @@ class FaselHdxProvider : MainAPI() {
             if (header.isNotBlank()) persistCookie(header)
         }
 
-        /** Poster headers carrying the killer's cookies for the
-         *  alternative domain, built by hand as a plain Cookie
-         *  header from the saved clearance — so posters load
-         *  through the same solved session. v6: the old version
-         *  called CloudflareKiller.getCookieHeaders, a method no
-         *  addon that installs in this host references, so it
-         *  is gone. */
-        private fun posterCookieHeaders(): Map<String, String> {
-            val cookie = killerCookieHeader() ?: persistedCookie() ?: return emptyMap()
-            if (cookie.isBlank()) return emptyMap()
-            return mapOf("Cookie" to cookie, "User-Agent" to SOLVED_UA)
-        }
-
         /** True when a response body is a challenge page rather
          *  than real site content. */
         private fun isChallengeText(text: String): Boolean {
@@ -383,20 +424,6 @@ class FaselHdxProvider : MainAPI() {
             l.contains("480") -> Qualities.P480
             l.contains("360") -> Qualities.P360
             else -> Qualities.Unknown
-        }
-    }
-
-    /** The card quality badge is a SearchQuality, not a
-     *  Qualities value (that enum is for extractor links). */
-    private fun searchQualityFromString(q: String?): SearchQuality? {
-        val l = q.orEmpty()
-        return when {
-            l.contains("2160") || l.contains("4K", ignoreCase = true) -> SearchQuality.HDR
-            l.contains("BluRay", ignoreCase = true) ||
-                l.contains("Blu-ray", ignoreCase = true) -> SearchQuality.BlueRay
-            l.contains("1080") || l.contains("720") -> SearchQuality.HD
-            l.contains("CAM", ignoreCase = true) -> SearchQuality.Cam
-            else -> null
         }
     }
 
@@ -702,20 +729,20 @@ class FaselHdxProvider : MainAPI() {
      *  the title contains "فيلم", else TvSeries. Returns null
      *  when the card has no URL or no title. */
     private fun Element.toSearchResult(): SearchResponse? {
-        val url = select("div.postDiv a").attr("href")
-        val poster = select("div.postDiv a div img")
-            .attr("data-src").ifEmpty { select("div.postDiv a div img").attr("src") }
-        val title = select("div.postDiv a div img").attr("alt")
+        val url = select("div.postDiv a").firstOrNull()?.attr("href").orEmpty()
+        val poster = select("div.postDiv a div img").firstOrNull()
+            ?.attr("data-src").orEmpty()
+            .ifEmpty {
+                select("div.postDiv a div img").firstOrNull()?.attr("src").orEmpty()
+            }
+        val title = select("div.postDiv a div img").firstOrNull()?.attr("alt").orEmpty()
         if (url.isBlank() || title.isBlank()) return null
         val clean = title
             .replace(Regex("""\s+-\s+فاصل إعلاني.*$"""), "")
             .trim()
-        val qualityRaw = select(".quality").first()?.text() ?: ""
         val type = if (clean.contains("فيلم")) TvType.Movie else TvType.TvSeries
         return newMovieSearchResponse(clean, fixUrl(url), type) {
             this.posterUrl = fixUrlNull(poster)
-            this.quality = searchQualityFromString(qualityRaw)
-            this.posterHeaders = posterCookieHeaders()
         }
     }
 
@@ -843,7 +870,7 @@ class FaselHdxProvider : MainAPI() {
                 val encoded = url.substringAfter("line=", "")
                 java.net.URLDecoder.decode(encoded, "UTF-8")
             }.getOrDefault(url)
-            return newMovieLoadResponse("تشخيص FaselHdx v6", url, TvType.Movie, url) {
+            return newMovieLoadResponse("تشخيص FaselHdx v7", url, TvType.Movie, url) {
                 this.plot = line
                 this.posterUrl = null
             }
@@ -877,7 +904,7 @@ class FaselHdxProvider : MainAPI() {
         cachedDetailText = fetch.text
         val doc = Jsoup.parse(fetch.text, url)
 
-        val titleRaw = doc.select("title").text()
+        val titleRaw = doc.select("title").firstOrNull()?.text().orEmpty()
         val title = titleRaw
             .replace(" - فاصل إعلاني", "")
             .replace(Regex("""\s+-\s+فاصل إعلاني.*$"""), "")
@@ -904,11 +931,19 @@ class FaselHdxProvider : MainAPI() {
             t.contains("سنة") || t.contains("موعد")
         }?.text()?.getIntFromText()?.takeIf { it in 1900..2100 }
 
-        val poster = doc.select("div.posterImg img").attr("src")
-            .ifEmpty { doc.select("div.seasonDiv.active img").attr("data-src") }
-        val synopsis = doc.select("div.singleDesc p").text()
+        val poster = doc.select("div.posterImg img").firstOrNull()
+            ?.attr("src").orEmpty()
+            .ifEmpty {
+                doc.select("div.seasonDiv.active img").firstOrNull()
+                    ?.attr("data-src").orEmpty()
+            }
+        // Elements.text() joins every <p>; the same text via
+        // Element.text() over the iteration (the form the working
+        // addons use).
+        val synopsis = doc.select("div.singleDesc p")
+            .map { it.text() }.joinToString(" ")
 
-        val isMovie = doc.select("div.epAll").isEmpty()
+        val isMovie = doc.select("div.epAll").firstOrNull() == null
         val type = if (isMovie) TvType.Movie
         else if (isAnimeTitle(title)) TvType.Anime else TvType.TvSeries
 
@@ -932,7 +967,6 @@ class FaselHdxProvider : MainAPI() {
                 this.plot = synopsis.ifBlank { null }
                 this.tags = tags
                 this.recommendations = recommendations
-                this.posterHeaders = posterCookieHeaders()
                 this.trailers = trailers
             }
         }
@@ -946,7 +980,8 @@ class FaselHdxProvider : MainAPI() {
         // fetches them sequentially (same fetches, no concurrency
         // primitives in this repo).
         val episodes = arrayListOf<Episode>()
-        val activeSeasonTitle = doc.select("div.seasonDiv.active div.title").text()
+        val activeSeasonTitle = doc.select("div.seasonDiv.active div.title")
+            .firstOrNull()?.text().orEmpty()
         val mainSeason = seasonOfOrNull(activeSeasonTitle) ?: 1
         for (a in doc.select("div.epAll a")) {
             val epNum = a.text().getIntFromText()
@@ -978,7 +1013,8 @@ class FaselHdxProvider : MainAPI() {
             ) ?: continue
             if (seasonFetch.code != 200 || isChallengeText(seasonFetch.text)) continue
             val sDoc = Jsoup.parse(seasonFetch.text, "$mainUrl/?p=$seasonId")
-            val seasonTitle = sDoc.select("div.seasonDiv.active div.title").text()
+            val seasonTitle = sDoc.select("div.seasonDiv.active div.title")
+                .firstOrNull()?.text().orEmpty()
             val season = seasonOfOrNull(seasonTitle) ?: continue
             for (a in sDoc.select("div.epAll a")) {
                 val epNum = a.text().getIntFromText()
@@ -992,7 +1028,7 @@ class FaselHdxProvider : MainAPI() {
             }
         }
         val distinctEpisodes = episodes
-            .distinctBy { Triple(it.season, it.episode, it.data) }
+            .distinctBy { Pair(it.season, it.episode) }
             .sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
 
         return newTvSeriesLoadResponse(clean, url, type, distinctEpisodes) {
@@ -1001,7 +1037,6 @@ class FaselHdxProvider : MainAPI() {
             this.plot = synopsis.ifBlank { null }
             this.tags = tags
             this.recommendations = recommendations
-            this.posterHeaders = posterCookieHeaders()
             this.trailers = trailers
         }
     }
@@ -1042,7 +1077,8 @@ class FaselHdxProvider : MainAPI() {
         // .downloadLinks a href -> POST it (killer interceptor,
         // referer mainUrl, timeout 120) -> div.dl-link a href.
         if (doc != null) {
-            val downloadUrl = doc.select(".downloadLinks a").attr("href")
+            val downloadUrl = doc.select(".downloadLinks a")
+                .firstOrNull()?.attr("href").orEmpty()
             if (downloadUrl.isNotBlank()) {
                 dl = 1
                 val player = runCatching {
@@ -1055,7 +1091,7 @@ class FaselHdxProvider : MainAPI() {
                 }.getOrNull()
                 val directLink = player?.let {
                     Jsoup.parse(it.text, downloadUrl)
-                        .select("div.dl-link a").attr("href")
+                        .select("div.dl-link a").firstOrNull()?.attr("href").orEmpty()
                 }.orEmpty()
                 if (directLink.isNotBlank()) {
                     persistSolvedClearance()
@@ -1086,7 +1122,7 @@ class FaselHdxProvider : MainAPI() {
         if (doc != null) {
             val iframeSrc = doc.select(
                 "iframe[name=\"player_iframe\"], #serverIframe, .player--iframe iframe"
-            ).attr("src")
+            ).firstOrNull()?.attr("src").orEmpty()
             if (iframeSrc.isNotBlank()) {
                 ifr = 1
                 val iframeUrl = fixUrl(iframeSrc)
@@ -1201,7 +1237,7 @@ class FaselHdxProvider : MainAPI() {
 
         // Nothing playable was found: one compact DEBUG line.
         emitDebug(
-            "FaselHdx v6 | dev=$devTag ck=$ck load=$load via=$via page=$page " +
+            "FaselHdx v7 | dev=$devTag ck=$ck load=$load via=$via page=$page " +
                 "dl=$dl ifr=$ifr m3u8=$m3u8 fb=$fb embeds=$embeds scan=$scan relay=$relay",
             callback
         )
@@ -1398,8 +1434,8 @@ class FaselHdxProvider : MainAPI() {
         }.getOrNull() ?: return false
         if (resp.code != 200) return false
         val json = runCatching { JSONObject(resp.text) }.getOrNull() ?: return false
-        val url = json.optString("url", "").ifBlank {
-            json.optString("direct", "")
+        val url = json.optString("url").ifBlank {
+            json.optString("direct")
         }
         if (url.isBlank()) return false
         emitDirect(url, embedUrl, callback)

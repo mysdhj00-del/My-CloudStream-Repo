@@ -25,14 +25,11 @@ import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.network.CloudflareKiller
-import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import com.lagradost.nicehttp.requestCreator
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -40,6 +37,30 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
+ * FaselHdx v6 — INSTALL FIX (2026-12-07). v5 would not install in
+ * Yumeiro: a warning triangle at install, i.e. the dex failed to
+ * load/verify. Cause, proven by dex comparison: v5 was the FIRST
+ * addon in this repo to reference WebViewResolver, M3u8Helper,
+ * CloudflareKiller.getCookieHeaders and nicehttp requestCreator —
+ * NONE of them is referenced by ANY addon that installs and works
+ * in this host (HorrorMovies, MovieBoxIN, EgyDead, Brestj,
+ * CinaMana, FasselHD, and the shipped Abu-Repo FaselHD v12
+ * itself). The v5 study had copied the Abu-Repo MAIN-BRANCH
+ * source, but the SHIPPED working artifact (v12, 12,878 B) is
+ * built from OLDER source (mainUrl faselhd.cloud, iframe +
+ * loadExtractor only) and contains none of those classes. v6
+ * removes every unproven reference: no WebViewResolver /
+ * M3u8Helper / requestCreator / getCookieHeaders / setDuration /
+ * setPosterHeaders. The iframe path now fetches the iframe page
+ * and emits direct .m3u8/.mp4 links as plain ExtractorLinks,
+ * plus loadExtractor on the iframe URL (the shipped working
+ * addon's path). Poster headers are built by hand from the saved
+ * clearance (a plain Cookie header) instead of getCookieHeaders.
+ * Duration is dropped (optional metadata). Also fixed in v6:
+ * stage-3 loadExtractor passed a lambda that DISCARDED the
+ * emitted link (found=true only) — it now forwards each link to
+ * the real callback, as Brestj does.
+ *
  * FaselHdx v5 — REBUILT on the WORKING Fassel addon.
  *
  * Studied repo (2026-12-06): alyabroudy1/Abu-Repo, provider FaselHD
@@ -84,17 +105,19 @@ import org.jsoup.nodes.Element
  *    fetched as $mainUrl/?p=<id> (Abu-Repo does the seasons in
  *    parallel; v5 does them sequentially — same fetches, no
  *    concurrency primitives in this repo).
- *  - loadLinks() — THE SERVER EXTRACTION v1-v4 never read:
- *    (1) FAST, no WebView: .downloadLinks a href -> POST it
- *    (killer interceptor, referer mainUrl, timeout 120) ->
- *    div.dl-link a href = the direct link, emitted as an
- *    ExtractorLink. (2) iframe[name="player_iframe"] src ->
- *    WebViewResolver waiting for master.m3u8 -> M3u8Helper
- *    .generateM3u8 -> the HLS links. v5 runs (1) first and
- *    only runs (2) when (1) finds nothing (stop at the first
- *    playable result); the Brestj generic sweep (extractors ->
- *    phone-side packed-JS dig -> relay) stays only as a
- *    fallback when both yield nothing.
+ *  - loadLinks(): (1) FAST, no WebView: .downloadLinks a href
+ *    -> POST it (killer interceptor, referer mainUrl, timeout
+ *    120) -> div.dl-link a href = the direct link, emitted as
+ *    an ExtractorLink. (2) iframe[name="player_iframe"] (plus
+ *    #serverIframe / .player--iframe iframe) src -> the host's
+ *    loadExtractor on the iframe URL, plus direct .m3u8/.mp4
+ *    links pulled out of the iframe page and emitted as plain
+ *    ExtractorLinks. v6 runs (1) first and only runs (2) when
+ *    (1) finds nothing (stop at the first playable result);
+ *    the Brestj generic sweep (extractors -> phone-side
+ *    packed-JS dig -> relay) stays only as a fallback when
+ *    both yield nothing. (v5's stage (2) used WebViewResolver
+ *    + M3u8Helper; v6 removed them — see the v6 note above.)
  *  - What makes it fast: plain fetch first, solve once and
  *    reuse the cookie jar, parallel home sections by default
  *    (no sequentialMainPage), parallel seasons/loadLinks in
@@ -285,16 +308,16 @@ class FaselHdxProvider : MainAPI() {
         }
 
         /** Poster headers carrying the killer's cookies for the
-         *  alternative domain — the studied repo's pattern, so
-         *  posters load through the same solved session. */
+         *  alternative domain, built by hand as a plain Cookie
+         *  header from the saved clearance — so posters load
+         *  through the same solved session. v6: the old version
+         *  called CloudflareKiller.getCookieHeaders, a method no
+         *  addon that installs in this host references, so it
+         *  is gone. */
         private fun posterCookieHeaders(): Map<String, String> {
-            val k = killer ?: return emptyMap()
-            return runCatching {
-                val h = k.getCookieHeaders(ALT_URL)
-                val out = HashMap<String, String>()
-                for (i in 0 until h.size) out[h.name(i)] = h.value(i)
-                out
-            }.getOrDefault(emptyMap())
+            val cookie = killerCookieHeader() ?: persistedCookie() ?: return emptyMap()
+            if (cookie.isBlank()) return emptyMap()
+            return mapOf("Cookie" to cookie, "User-Agent" to SOLVED_UA)
         }
 
         /** True when a response body is a challenge page rather
@@ -820,7 +843,7 @@ class FaselHdxProvider : MainAPI() {
                 val encoded = url.substringAfter("line=", "")
                 java.net.URLDecoder.decode(encoded, "UTF-8")
             }.getOrDefault(url)
-            return newMovieLoadResponse("تشخيص FaselHdx v5", url, TvType.Movie, url) {
+            return newMovieLoadResponse("تشخيص FaselHdx v6", url, TvType.Movie, url) {
                 this.plot = line
                 this.posterUrl = null
             }
@@ -866,13 +889,9 @@ class FaselHdxProvider : MainAPI() {
         val singleCols = doc.select(
             "div[id=\"singleList\"] div[class=\"col-xl-6 col-lg-6 col-md-6 col-sm-6\"]"
         )
-        var durationMin: Int? = null
         var tags: List<String>? = null
         for (col in singleCols) {
             val txt = col.text()
-            if (txt.contains("مدة") || txt.contains("توقيت")) {
-                durationMin = txt.getIntFromText()
-            }
             if (txt.contains("تصنيف الفيلم")) {
                 tags = col.select("a").map { it.text().trim() }
                     .filter { it.isNotBlank() }
@@ -911,7 +930,6 @@ class FaselHdxProvider : MainAPI() {
                 this.posterUrl = fixUrlNull(poster)
                 this.year = yearFinal
                 this.plot = synopsis.ifBlank { null }
-                this.duration = durationMin
                 this.tags = tags
                 this.recommendations = recommendations
                 this.posterHeaders = posterCookieHeaders()
@@ -978,7 +996,6 @@ class FaselHdxProvider : MainAPI() {
             .sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
 
         return newTvSeriesLoadResponse(clean, url, type, distinctEpisodes) {
-            this.duration = durationMin
             this.posterUrl = fixUrlNull(poster)
             this.year = yearFinal
             this.plot = synopsis.ifBlank { null }
@@ -1058,36 +1075,52 @@ class FaselHdxProvider : MainAPI() {
             }
         }
 
-        // (2) IFRAME — the studied repo's WebView path, only when
-        // the download found nothing: iframe[name="player_iframe"]
-        // src -> WebViewResolver waiting for master.m3u8 ->
-        // M3u8Helper.generateM3u8 -> the HLS links.
+        // (2) IFRAME — the player iframe, resolved WITHOUT
+        // WebViewResolver or M3u8Helper. v5 used both and the addon
+        // would not install in this host (warning triangle):
+        // neither class is referenced by ANY addon that installs
+        // here, so v6 drops them. Instead, like the SHIPPED
+        // working addon: hand the iframe URL to the host's own
+        // loadExtractor, and pull direct .m3u8/.mp4 links out of
+        // the iframe page and emit each as a plain ExtractorLink.
         if (doc != null) {
-            val iframeSrc = doc.select("iframe[name=\"player_iframe\"]").attr("src")
+            val iframeSrc = doc.select(
+                "iframe[name=\"player_iframe\"], #serverIframe, .player--iframe iframe"
+            ).attr("src")
             if (iframeSrc.isNotBlank()) {
                 ifr = 1
                 val iframeUrl = fixUrl(iframeSrc)
-                val resolved = runCatching {
-                    WebViewResolver(Regex("""master\.m3u8"""))
-                        .resolveUsingWebView(
-                            requestCreator("GET", iframeUrl, referer = mainUrl)
-                        ).first
-                }.getOrNull()
-                val m3u8Url = resolved?.url?.toString()
-                if (m3u8Url != null) {
-                    persistSolvedClearance()
-                    val links = runCatching {
-                        M3u8Helper.generateM3u8(
-                            name,
-                            m3u8Url,
-                            referer = mainUrl
-                        )
-                    }.getOrNull().orEmpty()
-                    for (link in links) {
-                        m3u8++
-                        callback.invoke(link)
+                // (2a) the host's own extractors on the iframe URL.
+                val extOk = runCatching {
+                    var found = false
+                    loadExtractor(iframeUrl, data, subtitleCallback) { link ->
+                        found = true
+                        callback(link)
                     }
-                    if (links.isNotEmpty()) return true
+                    found
+                }.getOrDefault(false)
+                if (extOk) return true
+                // (2b) direct .m3u8/.mp4 links out of the iframe page.
+                val iframeText = fetchDoc(iframeUrl, allowSolve = true)?.text
+                if (iframeText != null) {
+                    val direct = Regex("""https?://[^\s"'<>]+\.(m3u8|mp4)(\?[^\s"'<>]*)?""")
+                        .findAll(iframeText).map { it.value }.distinct()
+                    for (u in direct) {
+                        m3u8++
+                        persistSolvedClearance()
+                        callback.invoke(
+                            newExtractorLink(
+                                name,
+                                "$name Direct",
+                                u,
+                                ExtractorLinkType.VIDEO
+                            ) {
+                                this.referer = mainUrl
+                                this.quality = Qualities.Unknown.value
+                            }
+                        )
+                    }
+                    if (direct.any()) return true
                 }
             }
         }
@@ -1134,10 +1167,17 @@ class FaselHdxProvider : MainAPI() {
             for (embed in ordered) {
                 embeds++
                 var ok = false
-                // Stage 1: known extractor hosts.
+                // Stage 1: known extractor hosts. v6: the lambda
+                // must FORWARD each link to the real callback —
+                // the v5 version only set found=true and discarded
+                // the link, so stage 1 "succeeded" while emitting
+                // nothing (Brestj passes the real callback).
                 ok = runCatching {
                     var found = false
-                    loadExtractor(embed, data, subtitleCallback) { found = true }
+                    loadExtractor(embed, data, subtitleCallback) { link ->
+                        found = true
+                        callback(link)
+                    }
                     found
                 }.getOrDefault(false)
                 if (ok) return true
@@ -1161,7 +1201,7 @@ class FaselHdxProvider : MainAPI() {
 
         // Nothing playable was found: one compact DEBUG line.
         emitDebug(
-            "FaselHdx v5 | dev=$devTag ck=$ck load=$load via=$via page=$page " +
+            "FaselHdx v6 | dev=$devTag ck=$ck load=$load via=$via page=$page " +
                 "dl=$dl ifr=$ifr m3u8=$m3u8 fb=$fb embeds=$embeds scan=$scan relay=$relay",
             callback
         )

@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TrailerData
@@ -18,19 +19,20 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.fixUrl
 import com.lagradost.cloudstream3.fixUrlNull
 import com.lagradost.cloudstream3.mainPageOf
-import com.lagradost.cloudstream3.network.CloudflareKiller
-import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
-import com.lagradost.cloudstream3.newTvSeriesSearchResponse
+import com.lagradost.cloudstream3.network.CloudflareKiller
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.nicehttp.requestCreator
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -38,199 +40,159 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * FaselHdx (faselhd.cc — entered via https://web12518x.faselhdx.life/main,
- * which 302-redirects to https://www.faselhd.cc/main) provider for
- * CloudStream 3. Built on the Brestj architecture (same template family
- * of provider: mainPageOf + grouped cards + episode detection + the
- * three-stage loadLinks chain + Trailer v4), but against THIS site's own
- * URL shapes, verified live 2026-12-05 via the page text:
+ * FaselHdx v5 — REBUILT on the WORKING Fassel addon.
  *
- *  - Lists: /main (latest news/episodes/movies/Asian episodes/anime/best
- *    series), /movies, /series, /episodes, /anime — WordPress pagination
- *    /page/{n}/ (verified: /movies/page/2/ shows a different list than
- *    /movies; ?page=2 does NOT paginate).
- *  - Detail: /movies/{slug} (film, carries "رقم الفيلم: #N"),
- *    /series/{slug} (series), /episodes/{slug} (single episode,
- *    "مسلسل X الموسم N – الحلقة M"), /anime/{slug} (anime series,
- *    carries "رقم المسلسل: #N" and "الحلقات: N حلقة").
- *  - Series pages link their episodes as /episodes/{slug}-الحلقة-{n}.
- *  - Search: /?s={q} (WordPress standard; the search page title
- *    "لقد بحثت عن" confirms the param — the text crawl showed no
- *    result rows, so search is implemented but UNVERIFIED on-device).
- *  - Playback: detail pages carry a "سيرفرات المشاهدة" (watch servers)
- *    section, but the server markup is not visible in text extraction
- *    (JS-rendered or attribute-driven). loadLinks therefore collects
- *    embeds from EVERY markup shape in the raw HTML (iframes, anchors,
- *    button data attributes, onclick handlers, raw URLs) and runs the
- *    Brestj three-stage chain: built-in extractors, phone-side dig
- *    (packed-JS unpacker + direct file extraction), then the relay
- *    resolver. The phone is the judge for whether the servers sit in
- *    the initial HTML.
- *  - Cloudflare: the site answers EVERY plain request with CF "Just a
- *    moment..." 403 (verified from the sandbox). EVERY fetch goes
- *    through CloudflareKiller (same pattern as EgyDead v26+ / CinaMana),
- *    and sequentialMainPage = true so a parallel section burst cannot
- *    fire several concurrent WebView solves.
- *  - v2 (2026-12-05): on-device v1 DEBUG was "FaselHdx v1 | page=200 |
- *    embeds=0 | scan=0" and the page "does not open directly, waits a
- *    long time". Two fixes. (1) PLAYBACK: the v1 collector only took
- *    iframes / data-embed-url / data-url+data-src with "/e/" or
- *    "/embed", and it DROPPED every same-domain URL — so a player page
- *    or a server button whose URL uses another path (/v/, /f/,
- *    /watch, /player) or a different data attribute was invisible.
- *    v2 widens the net: every data-* attribute, <script> blocks,
- *    same-domain player pages (/player /embed /watch /play /server),
- *    and known video hosts by name regardless of path. The exact
- *    server markup is still unconfirmed from the sandbox (the raw
- *    HTML cannot be fetched there — CF blocks every server-side
- *    fetch; the live-browser read is still owed), so v2 also logs
- *    the page structure in DEBUG (id=, srv=, dat=, scr=, same=) for
- *    the next phone test to name the real shape. (2) SLOWNESS: the
- *    CloudflareKiller was a per-provider lazy instance, so every
- *    provider recreation wiped the WebView cookies (its init calls
- *    removeAllCookies) and dropped the cached cf_clearance, forcing
- *    a fresh WebView solve; v2 holds ONE killer in a companion
- *    object (one clearance per app process). load() and loadLinks()
- *    also fetched the same detail page twice; v2 caches the detail
- *    text by URL and reuses it in loadLinks.
- *  - v3 (2026-12-06): REGRESSION — v2 installed and the addon does
- *    NOT open on the TV or the phone (v1's phone detail page DID
- *    load, page=200); the TV shows "Timed out waiting for 120000
- *    ms". Read the library CloudflareKiller + WebViewResolver source
- *    (recloudstream/cloudstream master, confirmed against the local
- *    stub jar) — the hang mechanism: (a) the WebView Turnstile solve
- *    waits up to the library's 60s timeout for a cf_clearance that
- *    never arrives in a background WebView (the cloud browser did
- *    11 verify-then-reset rounds on this site and never passed), so
- *    ONE challenged fetch can burn 60s; five sequential home
- *    sections burn ~300s, past the app's 120s HTTP timeout — the
- *    home never opens. (b) savedCookies is per-instance and, once a
- *    host entry is set, intercept replays it FOREVER without ever
- *    re-validating the response or re-solving — and
- *    trySolveWithSavedCookies saves ANY CookieManager string
- *    containing "cf_clearance", including a stale one from a partial
- *    attempt — so a bad clearance poisons the instance permanently.
- *    v1's per-provider instance was discarded on provider
- *    recreation (a fresh solve chance); v2's process singleton
- *    keeps the bad state forever. FIX: the killer stays shared but
- *    RECOVERABLE — one instance, discarded (fresh one created) the
- *    moment a solve fails or a replayed clearance answers 403/503,
- *    plus a 60s solve cooldown (plain fetches only) so one stuck
- *    solve cannot poison the home load; every fetch goes through a
- *    bounded OkHttp client (callTimeout 25s, well under the app's
- *    120s) — plain first, the killer only on a real CF challenge,
- *    straight through it when it already holds the host's clearance.
- *    (CI re-trigger: the first v3 run died on a transient JitPack
- *    404 for the gradle plugin POM, before any code compiled.)
- *    The v2 widened collector and the detail-text cache are kept.
- *  - v4 (2026-12-06): DIAGNOSTIC version — no fix guess, per the
- *    panel (duck.ai, 6 models, 2026-12-06) and the v4 probe. On-device
- *    v3 state (user-corrected): NOTHING shows on the TV; the catalog
- *    shows ONLY on the phone, and there the LINKS don't work (tap a
- *    title/play does nothing). The v4 probe found no clean path: the
- *    root page is a landing page with zero listings, every listing
- *    path is challenged (403) or unreachable, and the exact
- *    server-button markup is still unread — so v4 does not encode
- *    another unproven fix. Instead it surfaces the failure: (1) TV
- *    and phone paths are SPLIT — the TV home NEVER opens a WebView
- *    (plain fetch with a saved cookie only) and a failed section
- *    returns a visible DIAGNOSTIC card naming its URL, HTTP code,
- *    path taken and byte count, instead of an empty row; (2) Step 0
- *    diagnostics — a "تشخيص FaselHdx v4" home row (last row) holds
- *    one card per section with device, path taken, code, bytes,
- *    challenge-vs-content, anchor/card/fresh counts and the first
- *    three raw card HTMLs, so the phone itself answers whether
- *    cards carry a real href or are script-driven; (3) load() never
- *    fails silently — a failed detail fetch returns a visible
- *    diagnostic page (URL + code + path taken + bytes) instead of
- *    throwing; (4) session persistence — a solved clearance is
- *    saved (cookie + timestamp + user agent) and sent on every
- *    later plain request, re-solving once on a 403 and retrying
- *    once. The panel's split is recorded honestly: two models
- *    refused challenge-bypass steps and one model's plan contained
- *    errors (a chain it claimed missing already exists here; a
- *    manifest/activity change that does not apply to a plugin; a
- *    concurrency primitive this repo forbids; a fabricated
- *    challenge token that cannot work) — none of those are used.
- *    The loadLinks DEBUG gains dev=/ck=/load= markers. The user
- *    reads v4 by screenshotting the home diagnostic row (TV and
- *    phone) and tapping a title to screenshot what appears (real
- *    detail page vs diagnostic page).
+ * Studied repo (2026-12-06): alyabroudy1/Abu-Repo, provider FaselHD
+ * v12, status 1 (Working), plugins.json lists it current
+ * (12,878 B .cs3 on the builds branch), recent fixes 2026-01-05/06:
+ * "Update domain to faselhds.biz", "Implement WebViewResolver and
+ * CloudflareKiller", "Improve link extraction reliability",
+ * "refactor FaselHD loadLinks to parallel". Full source read at
+ * ~/workspace/faselhdx/evidence/v5/study/AbuRepo_FaselHD.kt
+ * (252 lines) and corroborated by De3vil/Faselhd (Playwright
+ * scraper: the player is an iframe whose content holds the links).
+ *
+ * What was learned — the data-access approach v1-v4 never had:
+ *  - Base URL is NOT faselhd.cc. The working addon uses
+ *    mainUrl = https://www.faselhds.biz with alternativeUrl =
+ *    https://faselhd.club (the .club domain redirects to
+ *    faselhd.cc). Same FaselHD catalog (Omega 2026 is film
+ *    #315736 on .cc and appears on .biz listings), different
+ *    theme from faselhd.cc — and the .biz theme is the one with
+ *    a working provider. v5 targets .biz, with .club as fallback.
+ *  - Cloudflare: plain app.get FIRST; only when the page title
+ *    is exactly "Just a moment..." does it retry the SAME path on
+ *    the alternative domain with the CloudflareKiller interceptor
+ *    (timeout 120). No custom HTTP client, no solve on every
+ *    request — the app's own client shares the solved cookies,
+ *    so later plain calls work. Poster requests carry the
+ *    killer's cookies as posterHeaders.
+ *  - Home sections are the .biz paths (all-movies, movies_top_views,
+ *    dubbed-movies, movies_top_imdb, series, recent_series, anime),
+ *    each ".../page/" + page. Cards: div#postList column divs;
+ *    each card is div.postDiv a (href), img data-src||src (poster),
+ *    img alt (title), .quality. Type is Movie when the title
+ *    contains "فيلم", else TvSeries.
+ *  - load(): a page is a movie when div.epAll is empty. Poster
+ *    div.posterImg img (fallback div.seasonDiv.active img
+ *    data-src). Year/duration/tags from div#singleList divs
+ *    ("سنة|موعد", "مدة|توقيت", "تصنيف الفيلم"). Title from the
+ *    page <title> minus " - فاصل إعلاني" and the marker words.
+ *    Synopsis div.singleDesc p. Series episodes come from
+ *    div.epAll a; other seasons from div#seasonList
+ *    div.seasonDiv (not .active) whose onclick carries "?p=<id>",
+ *    fetched as $mainUrl/?p=<id> (Abu-Repo does the seasons in
+ *    parallel; v5 does them sequentially — same fetches, no
+ *    concurrency primitives in this repo).
+ *  - loadLinks() — THE SERVER EXTRACTION v1-v4 never read:
+ *    (1) FAST, no WebView: .downloadLinks a href -> POST it
+ *    (killer interceptor, referer mainUrl, timeout 120) ->
+ *    div.dl-link a href = the direct link, emitted as an
+ *    ExtractorLink. (2) iframe[name="player_iframe"] src ->
+ *    WebViewResolver waiting for master.m3u8 -> M3u8Helper
+ *    .generateM3u8 -> the HLS links. v5 runs (1) first and
+ *    only runs (2) when (1) finds nothing (stop at the first
+ *    playable result); the Brestj generic sweep (extractors ->
+ *    phone-side packed-JS dig -> relay) stays only as a
+ *    fallback when both yield nothing.
+ *  - What makes it fast: plain fetch first, solve once and
+ *    reuse the cookie jar, parallel home sections by default
+ *    (no sequentialMainPage), parallel seasons/loadLinks in
+ *    the original (sequential here, same fetches), simple
+ *    selectors, usesWebView = true.
+ *
+ * What v5 merges from Brestj (speed/quality) and from v3/v4:
+ *  - Per-section dedup (seen URL set + one card per series) so
+ *    sideways scroll shows every page once; hasNext from the
+ *    fresh-card count (Abu-Repo returns page 1 only).
+ *  - Per-card try/catch: one throwing card cannot kill a page.
+ *  - Episode/season tracking with Arabic ordinals and compounds
+ *    ("الموسم الثامن والعشرون" = 28), episodes distinct and
+ *    sorted by season then episode.
+ *  - Trailer v4 (original language only).
+ *  - Recoverable shared CloudflareKiller (v3): discarded the
+ *    moment a solve fails or a replayed clearance answers
+ *    403/503, plus a 60s solve cooldown — a stale clearance
+ *    can never poison the instance forever.
+ *  - Session persistence (v4, panel point 4): a solved
+ *    clearance is saved (30-min TTL) and sent as a Cookie
+ *    header on later plain requests; one fresh solve on a 403,
+ *    then retry once.
+ *  - Split TV/phone paths (v4, panel point 1): the TV home
+ *    NEVER opens a WebView solve — a challenged section fails
+ *    fast with a single compact DIAG card instead of a blank
+ *    home; the phone solves once and reuses the clearance.
+ *  - Visible load() failure (v4): a failed detail fetch
+ *    returns a diagnostic page (URL + code + path taken)
+ *    instead of a silent throw, so a tap always produces a
+ *    visible outcome. A single compact DEBUG line in
+ *    loadLinks (dev=/ck=/load=/dl=/ifr=/m3u8=/fb=/scan=/relay=).
+ *    The v4 full diagnostic home row is REMOVED (it costs home
+ *    speed); only the failed-section card and the compact line
+ *    remain.
+ *
+ * What v5 does NOT do (learned, recorded honestly):
+ *  - faselhd.cc (the user's original site, entered via
+ *    web12518x.faselhdx.life) is a DIFFERENT theme (AflamPlus):
+ *    its «سيرفرات المشاهدة» servers are <li class="server--item"
+ *    data-id="N"> with a FOLLOWING <li class="embed-src"
+ *    data-src=""> whose data-src is EMPTY in the static HTML —
+ *    the embed URLs are filled by the theme's setup.js, which
+ *    404s from the sandbox, and its REST API 404s too (verified
+ *    2026-12-06 from the captured live watch page in
+ *    study/debug_watch_live.txt, film Deep Cover 2025). No
+ *    static scrape can read those servers; v5 does not guess at
+ *    them. If the .biz theme ever dies, .cc needs the setup.js
+ *    AJAX route reverse-engineered from a live browser.
+ *  - The Kahitdgku FasselHD API is DOWN (500 for every detail
+ *    ID probed) — v5 does not build on it.
  *  - Every request carries an Android-Chrome header set.
- *  - No playable DEBUG/test link anywhere: the DEBUG source uses the
- *    unroutable 127.0.0.1 address (the player auto-advances to the next
- *    mirror on a source error, so a real test clip could play as if it
- *    were the episode).
+ *  - No playable DEBUG/test link anywhere: the DEBUG source
+ *    uses the unroutable 127.0.0.1 address.
  */
 class FaselHdxProvider : MainAPI() {
-    override var mainUrl = "https://www.faselhd.cc"
+    override var mainUrl = "https://www.faselhds.biz"
+    private val alternativeUrl = ALT_URL
     override var name = "FaselHdx"
     override var lang = "ar"
-    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
+    override val usesWebView = true
+    override val supportedTypes = setOf(
+        TvType.Movie,
+        TvType.TvSeries,
+        TvType.Anime,
+        TvType.AsianDrama
+    )
     override val hasMainPage = true
-    override val hasQuickSearch = false
-    override var sequentialMainPage = true
 
     companion object {
+        private const val ALT_URL = "https://faselhd.club"
         // v3 — ONE RECOVERABLE CloudflareKiller per app process.
         // The library's killer keeps cf_clearance in a per-instance
         // in-memory map and, once a host entry is set, replays it
-        // FOREVER without re-validating or re-solving — so a stale
-        // clearance poisons the instance permanently, and a solve
-        // that never completes (Turnstile in a background WebView)
-        // burns up to the library's 60s per challenged fetch. v2's
-        // plain companion singleton therefore stayed stuck; v3
-        // discards it the moment a solve fails or a replayed
-        // clearance answers 403/503, so the next attempt creates a
-        // FRESH one — recoverability, not a fresh killer per request
-        // (no solve storm: a failed solve also starts a 60s
-        // cooldown during which fetches go plain-only).
+        // without re-validating — so a stale clearance poisons the
+        // instance permanently. Discard it the moment a solve fails
+        // or a replayed clearance answers 403/503, so the next
+        // attempt creates a FRESH one. A failed solve also starts
+        // a 60s cooldown (plain fetches only) — no solve storm.
         private val killerLock = Any()
         @Volatile private var killer: CloudflareKiller? = null
-        @Volatile private var killerClient: okhttp3.OkHttpClient? = null
         @Volatile private var solveBlockedUntilMs: Long = 0L
-
-        // Hard bound per fetch, well under the app's 120s HTTP
-        // timeout: one solve attempt may never hang a request.
-        private const val FETCH_TIMEOUT_SEC = 25L
-        // After a failed solve, no new solve for 60s.
         private const val SOLVE_COOLDOWN_MS = 60_000L
 
-        private val plainClient: okhttp3.OkHttpClient by lazy {
-            okhttp3.OkHttpClient.Builder()
-                .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(FETCH_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS)
-                .callTimeout(FETCH_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS)
-                .build()
-        }
-
-        private fun getKillerClient(): okhttp3.OkHttpClient {
-            var c = killerClient
-            if (c == null) {
+        private fun currentKiller(): CloudflareKiller {
+            var k = killer
+            if (k == null) {
                 synchronized(killerLock) {
-                    c = killerClient ?: run {
-                        val k = CloudflareKiller()
-                        killer = k
-                        okhttp3.OkHttpClient.Builder()
-                            .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
-                            .readTimeout(FETCH_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS)
-                            .callTimeout(FETCH_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS)
-                            .addInterceptor(k)
-                            .build()
-                            .also { killerClient = it }
-                    }
+                    k = killer ?: CloudflareKiller().also { killer = it }
                 }
             }
-            return c!!
+            return k!!
         }
 
-        /** Discard the current killer (and its client) so the next
-         *  attempt creates a FRESH one. */
+        /** Discard the current killer so the next attempt creates
+         *  a FRESH one. */
         private fun resetKiller() {
-            synchronized(killerLock) {
-                killer = null
-                killerClient = null
-            }
+            synchronized(killerLock) { killer = null }
         }
 
         /** A solve failed: discard the killer and start the cooldown. */
@@ -238,8 +200,6 @@ class FaselHdxProvider : MainAPI() {
             resetKiller()
             solveBlockedUntilMs = System.currentTimeMillis() + SOLVE_COOLDOWN_MS
         }
-
-        // ---------- v4: device split + Step 0 diagnostics ----------
 
         /** The user agent every request carries (also saved with a
          *  solved clearance, per the panel's session-persistence
@@ -262,40 +222,7 @@ class FaselHdxProvider : MainAPI() {
         /** Short device tag used in every DEBUG line. */
         val devTag: String get() = if (isTv) "TV" else "PH"
 
-        /** One home section's Step 0 record: what the fetch
-         *  returned and what the parser found in it. */
-        private data class SectionDiag(
-            val section: String,
-            val url: String,
-            val code: Int,
-            val via: String,
-            val bytes: Int,
-            val challenge: Boolean,
-            val anchors: Int,
-            val cards: Int,
-            val fresh: Int,
-            val samples: List<String>
-        )
-
-        private val diagLock = Any()
-        private val sectionDiags = LinkedHashMap<String, SectionDiag>()
-        private var lastLoadUrl: String? = null
-        private var lastLoadOk: Boolean = false
-        private var lastLoadLine: String = ""
-
-        private fun recordSection(d: SectionDiag) {
-            synchronized(diagLock) { sectionDiags[d.section] = d }
-        }
-
-        private fun recordLoad(url: String, ok: Boolean, line: String) {
-            synchronized(diagLock) {
-                lastLoadUrl = url
-                lastLoadOk = ok
-                lastLoadLine = line
-            }
-        }
-
-        // ---------- v4: session persistence (phone) ----------
+        // ---------- session persistence ----------
 
         /** A solved clearance lives 30 minutes here; older than
          *  that it is dropped and the next fetch solves fresh. */
@@ -338,30 +265,36 @@ class FaselHdxProvider : MainAPI() {
             return p.getString("cf_cookie", null)
         }
 
-        private fun clearPersistedCookie() {
-            runCatching {
-                prefs()?.edit()?.remove("cf_cookie")?.remove("cf_cookie_ts")
-                    ?.remove("cf_cookie_ua")?.apply()
-            }
-        }
-
-        /** The clearance the current killer holds for this host,
-         *  as one Cookie header value — the proven repo pattern
-         *  (Wecima2 / Cima4y poster headers). */
-        private fun killerCookieHeader(host: String): String? {
-            val cookies = killer?.savedCookies?.get(host) ?: return null
+        /** The clearance the current killer holds for any
+         *  faselhd host, as one Cookie header value — or null
+         *  when the killer holds none. */
+        private fun killerCookieHeader(): String? {
+            val k = killer ?: return null
+            val cookies = k.savedCookies.entries
+                .firstOrNull { (host, _) -> host.contains("faselhd") }
+                ?.value ?: return null
             if (cookies.isEmpty()) return null
             return cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
         }
 
-        /** Short session state for the DEBUG lines: persisted
-         *  cookie present, cooldown active, killer holds a
-         *  clearance for the site host. */
-        private fun sessionState(): String {
-            val ck = if (persistedCookie() != null) "persisted" else "none"
-            val cool = if (System.currentTimeMillis() < solveBlockedUntilMs) "cool" else "open"
-            val kl = if (killer?.savedCookies?.containsKey("www.faselhd.cc") == true) "held" else "none"
-            return "ck=$ck cool=$cool killer=$kl"
+        /** Save the clearance the killer just solved, so later
+         *  plain requests (and the posters) can reuse it. */
+        private fun persistSolvedClearance() {
+            val header = killerCookieHeader() ?: return
+            if (header.isNotBlank()) persistCookie(header)
+        }
+
+        /** Poster headers carrying the killer's cookies for the
+         *  alternative domain — the studied repo's pattern, so
+         *  posters load through the same solved session. */
+        private fun posterCookieHeaders(): Map<String, String> {
+            val k = killer ?: return emptyMap()
+            return runCatching {
+                val h = k.getCookieHeaders(ALT_URL)
+                val out = HashMap<String, String>()
+                for (i in 0 until h.size) out[h.name(i)] = h.value(i)
+                out
+            }.getOrDefault(emptyMap())
         }
 
         /** True when a response body is a challenge page rather
@@ -374,6 +307,17 @@ class FaselHdxProvider : MainAPI() {
                 text.contains("Verify you are human", ignoreCase = true) ||
                 text.contains("التحقق من أنك إنسان", ignoreCase = true)
         }
+
+        /** True when a fetch result is a Cloudflare challenge
+         *  (the studied repo's exact signal is the page title
+         *  "Just a moment..."; a 403/503 with challenge markers
+         *  counts too). */
+        private fun isChallengePage(code: Int, text: String?): Boolean {
+            val t = text.orEmpty()
+            if (t.contains("<title>Just a moment...</title>")) return true
+            if (code != 403 && code != 503) return false
+            return isChallengeText(t)
+        }
     }
 
     // Detail page cache (v2): load() and loadLinks() used to fetch the
@@ -381,6 +325,11 @@ class FaselHdxProvider : MainAPI() {
     // (keyed by URL) so opening a title costs one fetch, not two.
     private var cachedDetailUrl: String? = null
     private var cachedDetailText: String? = null
+
+    // Did load() run for this exact URL, and did it succeed?
+    // (Answers whether the tap reached load() at all.)
+    @Volatile private var lastLoadUrl: String? = null
+    @Volatile private var lastLoadOk: Boolean = false
 
     private val browserHeaders = mapOf(
         "User-Agent" to SOLVED_UA,
@@ -394,167 +343,39 @@ class FaselHdxProvider : MainAPI() {
 
     private val relayBase = "https://egydead-stremio.onrender.com"
 
-    // ---------- bounded fetch (v3) ----------
-
-    /** One fetch result. `via` names the path taken, for the DEBUG
-     *  line: plain (no challenge), cookie (killer replayed a saved
-     *  clearance), solved (one bounded solve), stale (replayed
-     *  clearance answered 403/503), cool (solve cooldown, plain
-     *  only). */
-    private data class FetchResult(val code: Int, val text: String?, val via: String)
-
-    /** A single bounded OkHttp call (25s wall clock, including any
-     *  WebView solve inside the interceptor). Blocking execute, the
-     *  same pattern Wecima2 uses for its search client. `cookie`
-     *  is a saved clearance, sent only on the plain client — the
-     *  killer client replays its own saved cookies through its
-     *  interceptor, so sending one there too would double it. */
-    private fun rawFetch(
-        client: okhttp3.OkHttpClient,
-        url: String,
-        referer: String?,
-        cookie: String? = null
-    ): FetchResult {
-        val req = okhttp3.Request.Builder()
-            .url(url)
-            .apply {
-                browserHeaders.forEach { (k, v) -> header(k, v) }
-                if (referer != null) header("Referer", referer)
-                if (cookie != null) header("Cookie", cookie)
-            }
-            .build()
-        client.newCall(req).execute().use { res ->
-            return FetchResult(res.code, res.body?.string(), "")
-        }
-    }
-
-    private fun isCfChallenge(code: Int, text: String?): Boolean {
-        if (code != 403 && code != 503) return false
-        val t = text.orEmpty()
-        return t.contains("Just a moment", ignoreCase = true) ||
-            t.contains("challenges.cloudflare.com", ignoreCase = true) ||
-            t.contains("cf-chl", ignoreCase = true) ||
-            t.contains("Attention Required", ignoreCase = true) ||
-            t.contains("cf_clearance", ignoreCase = true)
-    }
-
-    /**
-     * v4 — EVERY site fetch goes through here.
-     *  TV (allowSolve = false): plain fetch only, with the saved
-     *  clearance when one is fresh — the WebView is NEVER opened
-     *  from the TV home. A failure is returned as-is (code +
-     *  path taken) so the caller can show it, never a hang.
-     *  Phone (allowSolve = true):
-     *   1. The killer already holds this host's clearance:
-     *      replay it straight through. A 200 persists the
-     *      clearance for later requests; a 403/503 means it went
-     *      stale — the killer is discarded and ONE fresh solve
-     *      is attempted (re-solve once on a 403, then retry
-     *      once).
-     *   2. Solve cooldown: plain fetch only, with the saved
-     *      clearance when fresh.
-     *   3. Plain first with the saved clearance: a 200 with it
-     *      returns via "persisted" (no solve spent); a 200
-     *      without one returns via "plain".
-     *   4. Only a real CF challenge triggers ONE bounded (25s)
-     *      solve attempt; a 200 persists the new clearance.
-     *  A failed solve discards the killer and starts the
-     *  cooldown; the caller gets null and fails fast instead of
-     *  hanging. Returns null only on a transport error/timeout
-     *  or a failed solve; any HTTP answer is returned.
-     */
-    private fun fetchPage(
-        url: String,
-        referer: String? = null,
-        allowSolve: Boolean = true
-    ): FetchResult? {
-        val host = runCatching { java.net.URI(url).host }.getOrNull()
-        val saved = persistedCookie()
-
-        // TV: no WebView, ever. Plain (with the saved clearance
-        // when fresh) or nothing.
-        if (!allowSolve) {
-            val r = runCatching {
-                rawFetch(plainClient, url, referer, saved)
-            }.getOrNull() ?: return null
-            return r.copy(via = if (saved != null) "tv-persisted" else "tv-plain")
-        }
-
-        val k = killer
-        if (host != null && k != null && k.savedCookies.containsKey(host)) {
-            val r = runCatching { rawFetch(getKillerClient(), url, referer) }.getOrNull()
-            if (r == null) {
-                noteSolveFailed()
-                return null
-            }
-            if (r.code == 200) {
-                killerCookieHeader(host)?.let { persistCookie(it) }
-                return r.copy(via = "cookie")
-            }
-            if (r.code == 403 || r.code == 503) {
-                // Stale clearance: discard it AND the saved one,
-                // then ONE fresh solve (re-solve once, retry once).
-                resetKiller()
-                clearPersistedCookie()
-                val fresh = runCatching {
-                    rawFetch(getKillerClient(), url, referer)
-                }.getOrNull()
-                if (fresh?.code == 200) {
-                    killerCookieHeader(host)?.let { persistCookie(it) }
-                    return fresh.copy(via = "solved")
-                }
-                noteSolveFailed()
-                return null
-            }
-            return r.copy(via = "cookie")
-        }
-        if (System.currentTimeMillis() < solveBlockedUntilMs) {
-            val r = runCatching {
-                rawFetch(plainClient, url, referer, saved)
-            }.getOrNull() ?: return null
-            return r.copy(via = if (saved != null) "cool-persisted" else "cool")
-        }
-        val plain = runCatching {
-            rawFetch(plainClient, url, referer, saved)
-        }.getOrNull() ?: return null
-        if (plain.code == 200) {
-            return plain.copy(via = if (saved != null) "persisted" else "plain")
-        }
-        if (!isCfChallenge(plain.code, plain.text)) return plain.copy(via = "plain")
-        val solved = runCatching { rawFetch(getKillerClient(), url, referer) }.getOrNull()
-        if (solved?.code == 200) {
-            if (host != null) killerCookieHeader(host)?.let { persistCookie(it) }
-            return solved.copy(via = "solved")
-        }
-        noteSolveFailed()
-        return null
-    }
-
-    // Sections mirror the site's own list pages.
-    override val mainPage = mainPageOf(
-        "$mainUrl/main" to "أحدث الإضافات",
-        "$mainUrl/movies" to "الأفلام",
-        "$mainUrl/series" to "المسلسلات",
-        "$mainUrl/episodes" to "الحلقات",
-        "$mainUrl/anime" to "الأنمي",
-        // v4 — diagnostic row, LAST: no fetch, its cards are built
-        // from the Step 0 records the five sections above left
-        // behind (sequential home, so it runs after them).
-        "$mainUrl/diag" to "تشخيص FaselHdx v4",
-    )
-
-    // Per-section set of card URLs already emitted, so sideways scrolling
-    // shows every page exactly once: a past-the-end page that clamps to
-    // the last page adds zero NEW cards and the lane stops instead of
-    // looping on repeats.
     private val seenBySection = HashMap<String, HashSet<String>>()
-
-    // Per-section set of series core names already emitted: a later page
-    // may carry the same series under a different episode URL, so the URL
-    // set alone cannot stop series repeats.
     private val seenSeriesBySection = HashMap<String, HashSet<String>>()
 
-    // ---------- helpers ----------
+    private fun String.getIntFromText(): Int? {
+        return Regex("""\d+""").find(this)?.groupValues?.firstOrNull()?.toIntOrNull()
+    }
+
+    private fun qualityFromString(q: String?): Qualities {
+        val l = q.orEmpty()
+        return when {
+            l.contains("2160") || l.contains("4K", ignoreCase = true) -> Qualities.P2160
+            l.contains("1440") -> Qualities.P1440
+            l.contains("1080") -> Qualities.P1080
+            l.contains("720") -> Qualities.P720
+            l.contains("480") -> Qualities.P480
+            l.contains("360") -> Qualities.P360
+            else -> Qualities.Unknown
+        }
+    }
+
+    /** The card quality badge is a SearchQuality, not a
+     *  Qualities value (that enum is for extractor links). */
+    private fun searchQualityFromString(q: String?): SearchQuality? {
+        val l = q.orEmpty()
+        return when {
+            l.contains("2160") || l.contains("4K", ignoreCase = true) -> SearchQuality.HDR
+            l.contains("BluRay", ignoreCase = true) ||
+                l.contains("Blu-ray", ignoreCase = true) -> SearchQuality.BlueRay
+            l.contains("1080") || l.contains("720") -> SearchQuality.HD
+            l.contains("CAM", ignoreCase = true) -> SearchQuality.Cam
+            else -> null
+        }
+    }
 
     private fun cleanTitle(raw: String): String = raw
         .trim()
@@ -567,141 +388,9 @@ class FaselHdxProvider : MainAPI() {
         .trim()
 
     private fun isAnimeTitle(title: String): Boolean =
-        title.contains("انمي") || title.contains("أنمي") || title.contains("كرتون")
-
-    /** Text that must never become a title: a duration badge, a view
-     * count, or a bare quality tag. */
-    private fun isJunkTitleText(text: String): Boolean {
-        if (text.isBlank()) return true
-        if (Regex("""^\d+:\d+(:\d+)?$""").matches(text)) return true
-        if (Regex("""^[\d,٬\s]+$""").matches(text)) return true
-        return false
-    }
-
-    /**
-     * The clean title of one card anchor. The card body carries quality /
-     * genre / rating / view-count metadata around the title, so the anchor
-     * text alone is unreliable — prefer the img alt (which carries the
-     * clean title on this site, e.g. "مسلسل The Rainmaker الموسم الثاني –
-     * الحلقة 8"), then the anchor's title attribute, then the anchor text
-     * cut from the "فيلم "/"مسلسل "/"انمي " marker.
-     */
-    private fun cardTitle(a: Element): String? {
-        val alt = a.selectFirst("img")?.attr("alt")?.trim().orEmpty()
-        if (alt.isNotBlank() && !isJunkTitleText(alt)) return cleanTitle(alt)
-        val attr = a.attr("title").trim()
-        if (attr.isNotBlank() && !isJunkTitleText(attr)) return cleanTitle(attr)
-        val text = a.text().trim().replace(Regex("""\s+"""), " ")
-        if (isJunkTitleText(text)) return null
-        for (marker in listOf("فيلم ", "مسلسل ", "انمي ", "أنمي ")) {
-            val idx = text.indexOf(marker)
-            if (idx >= 0) return cleanTitle(text.substring(idx))
-        }
-        return cleanTitle(text).ifBlank { null }
-    }
-
-    /**
-     * Merges one card's anchors (all sharing one detail URL) into a
-     * single SearchResponse: the poster may live on a different anchor
-     * than the title.
-     */
-    private fun List<Element>.toCard(href: String): SearchResponse? {
-        var poster: String? = null
-        for (a in this) {
-            val img = a.selectFirst("img") ?: continue
-            poster = fixUrlNull(img.attr("data-src"))
-                ?: fixUrlNull(img.attr("data-lazy-src"))
-                ?: fixUrlNull(img.attr("src"))?.takeIf { !it.contains("blank") && !it.contains("pixel") }
-            if (poster != null) break
-        }
-        var title: String? = null
-        for (a in this) {
-            title = cardTitle(a)
-            if (!title.isNullOrBlank()) break
-        }
-        if (title.isNullOrBlank()) return null
-        val year = Regex("""(19|20)\d{2}""").find(title)?.value?.toIntOrNull()
-        return buildCard(title, href, poster, year)
-    }
-
-    /** Builds the typed card for a title, shared by toCard and the
-     * series-grouping step (which retitles a card to its series core). */
-    private fun buildCard(title: String, href: String, poster: String?, year: Int?): SearchResponse {
-        val isSeries = title.contains("مسلسل") || title.contains("الحلقة") || title.contains("الموسم")
-        return when {
-            isAnimeTitle(title) ->
-                newAnimeSearchResponse(title, href, TvType.Anime) {
-                    this.posterUrl = poster
-                    this.year = year
-                }
-            isSeries ->
-                newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
-                    this.posterUrl = poster
-                    this.year = year
-                }
-            else ->
-                newMovieSearchResponse(title, href, TvType.Movie) {
-                    this.posterUrl = poster
-                    this.year = year
-                }
-        }
-    }
-
-    /**
-     * The series a card belongs to, or null when the card is not a series
-     * episode (no "الحلقة" in its title). Drops the season part, the
-     * episode tail ("– الحلقة 8", "الحلقة 12 والأخيرة") and the
-     * مترجمة/مدبلجة tails — so every episode of one series maps to the
-     * same key.
-     */
-    private fun seriesCoreKey(title: String): String? {
-        if (!title.contains("الحلقة")) return null
-        var s = title
-        s = s.replace(Regex("""\s*الموسم\s.*$"""), "")
-        s = s.replace(Regex("""\s*–\s*الحلقة\s.*$"""), "")
-        s = s.replace(Regex("""\s*الحلقة\s.*$"""), "")
-        s = s.replace(Regex("""\s+((مترجمة|مدبلجة|مترجم|مدبلج|HD)\s*)+$"""), "")
-        s = s.trim()
-        return s.ifBlank { null }
-    }
-
-    private fun Document.parseCards(): List<SearchResponse> {
-        // Group every detail anchor by its URL, then merge each group
-        // into one card (poster + title may live on different anchors).
-        val byUrl = LinkedHashMap<String, MutableList<Element>>()
-        select("a[href]").forEach { a ->
-            val raw = a.attr("href").trim()
-            if (raw.isBlank()) return@forEach
-            val href = fixUrl(raw)
-            val isDetail = href.contains("/movies/") || href.contains("/series/") ||
-                href.contains("/episodes/") || href.contains("/anime/")
-            if (!isDetail) return@forEach
-            // Skip in-page anchors and the short-link copies.
-            if (href.contains("#")) return@forEach
-            byUrl.getOrPut(href) { mutableListOf() } += a
-        }
-        val merged = ArrayList<SearchResponse>()
-        for ((href, anchors) in byUrl) {
-            val item = runCatching { anchors.toCard(href) }.getOrNull() ?: continue
-            merged += item
-        }
-        // ONE card per series: episode cards of the same series collapse
-        // into the first (topmost = latest) episode's card, retitled to
-        // the series core name. Movies are never grouped.
-        val out = ArrayList<SearchResponse>()
-        val seenSeries = HashSet<String>()
-        for (item in merged) {
-            val key = seriesCoreKey(item.name)
-            if (key == null) {
-                out += item
-                continue
-            }
-            if (!seenSeries.add(key)) continue
-            val keyYear = Regex("""(19|20)\d{2}""").find(key)?.value?.toIntOrNull()
-            out += buildCard(key, item.url, item.posterUrl, keyYear)
-        }
-        return out
-    }
+        title.contains("انمي", ignoreCase = true) ||
+            title.contains("أنمي", ignoreCase = true) ||
+            title.contains("anime", ignoreCase = true)
 
     private val seasonOrdinals = mapOf(
         "الأول" to 1, "الاول" to 1, "الثاني" to 2, "الثالث" to 3, "الرابع" to 4,
@@ -741,590 +430,566 @@ class FaselHdxProvider : MainAPI() {
         return null
     }
 
-    // ---------- API ----------
-
-    // ---------- v4: diagnostic cards ----------
-
-    /** Encodes a full diagnostic line into a card URL. load()
-     *  intercepts the faselhdx://diag scheme and renders it as a
-     *  diagnostic page — the URL is never fetched. */
-    private fun diagUrl(fullLine: String): String {
-        return "faselhdx://diag?d=" +
-            java.net.URLEncoder.encode(fullLine, "UTF-8")
-    }
-
-    /** One diagnostic card: a compact title the user can read on
-     *  the home screen; the full line rides in the URL and is
-     *  shown by load() when the card is tapped. */
-    private fun diagCard(title: String, fullLine: String): SearchResponse {
-        return newMovieSearchResponse(title, diagUrl(fullLine), TvType.Movie) {
-            this.posterUrl = null
+    private fun latinTitleCandidates(title: String): List<String> {
+        val base = cleanTitle(title)
+            .replace(Regex("""\s+-\s+.*$"""), "")
+            .replace(Regex("""\s*\(.*\)"""), "")
+            .replace(Regex("""\s+مترجم.*$"""), "")
+            .trim()
+        val candidates = arrayListOf<String>()
+        val hasLatin = base.any { it in 'a'..'z' || it in 'A'..'Z' }
+        if (hasLatin) candidates.add(base)
+        if (base.contains(":")) {
+            candidates.add(base.substringBefore(":").trim())
+            candidates.add(base.substringAfter(":").trim())
         }
-    }
-
-    /** The first three raw card anchors of a listing page, each
-     *  truncated: the panel's href check — do the cards carry a
-     *  real href, or are they script-driven with no anchor for
-     *  the parser to find? */
-    private fun firstCardSamples(document: Document): List<String> {
-        val out = ArrayList<String>()
-        document.select("a[href]").forEach { a ->
-            if (out.size >= 3) return@forEach
-            val raw = a.attr("href").trim()
-            if (raw.isBlank()) return@forEach
-            val fixed = fixUrl(raw)
-            val isDetail = fixed.contains("/movies/") || fixed.contains("/series/") ||
-                fixed.contains("/episodes/") || fixed.contains("/anime/")
-            if (!isDetail || fixed.contains("#")) return@forEach
-            val html = a.outerHtml().replace(Regex("""\s+"""), " ").trim()
-            out += html.take(100)
-        }
-        return out
-    }
-
-    /** The compact Step 0 line for one section (home card title)
-     *  and the full line (diagnostic page body). */
-    private fun sectionDiagLines(d: SectionDiag): Pair<String, String> {
-        val short = "DIAG v4 | $devTag | ${d.section} | ${d.code} ${d.via} | ${d.bytes}B | a${d.anchors} c${d.cards} f${d.fresh}"
-        val full = "$short || url=${d.url} || challenge=${d.challenge} || ${sessionState()} || samples=${d.samples.joinToString(" ~ ")}"
-        return short to full
-    }
-
-    /** Cards for the diagnostic home row: one per attempted
-     *  section (full Step 0 line), one session card, and the last
-     *  load() outcome when one exists. */
-    private fun buildDiagSectionCards(): List<SearchResponse> {
-        val diags: List<SectionDiag>
-        val loadLine: String
-        synchronized(diagLock) {
-            diags = sectionDiags.values.toList()
-            loadLine = lastLoadLine
-        }
-        if (diags.isEmpty() && loadLine.isBlank()) {
-            return listOf(
-                diagCard(
-                    "DIAG v4 | $devTag | no data yet",
-                    "DIAG v4 | $devTag | no section fetched yet — open the home rows first, then return here. || ${sessionState()}"
-                )
-            )
-        }
-        val out = ArrayList<SearchResponse>()
-        for (d in diags) {
-            val (short, full) = sectionDiagLines(d)
-            out += diagCard(short, full)
-        }
-        out += diagCard(
-            "DIAG v4 | $devTag | session | ${sessionState()}",
-            "DIAG v4 | $devTag | session || ${sessionState()} || killer-held=${killer?.savedCookies?.containsKey("www.faselhd.cc") == true}"
-        )
-        if (loadLine.isNotBlank()) {
-            out += diagCard(loadLine.take(120), loadLine)
-        }
-        return out
-    }
-
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // v4 — diagnostic row: no fetch, cards from the Step 0 store.
-        if (request.data.endsWith("/diag")) {
-            return newHomePageResponse(
-                request.name, buildDiagSectionCards(), hasNext = false
-            )
-        }
-        // WordPress pagination: /movies/page/2/ (verified live).
-        val base = request.data.trimEnd('/')
-        val url = if (page <= 1) request.data else "$base/page/$page/"
-        // v4 — the TV home NEVER opens a WebView; the phone path
-        // solves once and reuses the saved clearance. A failed
-        // section returns a VISIBLE diagnostic card, never an
-        // empty row.
-        val fetched = fetchPage(url, allowSolve = !isTv)
-        val code = fetched?.code ?: 0
-        val via = fetched?.via ?: "none"
-        val bytes = fetched?.text?.length ?: 0
-        val text = fetched?.takeIf { it.code == 200 }?.text
-        if (text == null) {
-            val challenge = fetched?.text?.let { isChallengeText(it) } ?: false
-            val d = SectionDiag(
-                request.name, url, code, via, bytes, challenge, 0, 0, 0, emptyList()
-            )
-            recordSection(d)
-            val (short, full) = sectionDiagLines(d)
-            return newHomePageResponse(
-                request.name, listOf(diagCard(short, full)), hasNext = false
-            )
-        }
-        val document = Jsoup.parse(text, url)
-        val samples = firstCardSamples(document)
-        val anchors = document.select("a[href]").count { a ->
-            val raw = a.attr("href").trim()
-            if (raw.isBlank()) return@count false
-            val href = fixUrl(raw)
-            (href.contains("/movies/") || href.contains("/series/") ||
-                href.contains("/episodes/") || href.contains("/anime/")) &&
-                !href.contains("#")
-        }
-        val items = document.parseCards()
-        val seen = seenBySection.getOrPut(request.data) { HashSet() }
-        val seenSeries = seenSeriesBySection.getOrPut(request.data) { HashSet() }
-        if (page <= 1) {
-            seen.clear()
-            seenSeries.clear()
-        }
-        val fresh = items.filter { item ->
-            if (!seen.add(item.url)) return@filter false
-            // A series card counts as new only if its series is new to
-            // this section — a later page may carry the same series
-            // under a different episode URL.
-            if ((item.type == TvType.TvSeries || item.type == TvType.Anime) &&
-                !seenSeries.add(item.name)
-            ) return@filter false
-            true
-        }
-        recordSection(
-            SectionDiag(
-                request.name, url, code, via, bytes,
-                isChallengeText(text), anchors, items.size, fresh.size, samples
-            )
-        )
-        return newHomePageResponse(request.name, fresh, hasNext = fresh.isNotEmpty())
-    }
-
-    override suspend fun search(query: String): List<SearchResponse> {
-        val url = mainUrl + "/?s=" + java.net.URLEncoder.encode(query, "UTF-8")
-        val text = fetchPage(url)?.takeIf { it.code == 200 }?.text ?: return emptyList()
-        return Jsoup.parse(text, url).parseCards()
+        return candidates.filter { it.length >= 3 }.distinct()
     }
 
     private val trailerHeaders = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-        "Accept-Language" to "en-US,en;q=0.9"
+        "User-Agent" to SOLVED_UA,
+        "Accept" to "*/*",
+        "Accept-Language" to "ar-EG,ar;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer" to "https://www.google.com/",
+        "Origin" to "https://www.google.com"
     )
 
-    private fun latinTitleCandidates(title: String): List<String> {
-        var t = title.replace(Regex("""[\u0600-\u06FF]+"""), " ")
-        t = t.replace(Regex("""(?i)\b(mtarjm|mudblj|online|web-dl|bluray|hd|hdts|hdcam|webdl)\b"""), " ")
-        t = t.replace(Regex("""[^A-Za-z0-9 :'\-!.,]+"""), " ")
-        t = t.replace(Regex("""\s+"""), " ").trim()
-        t = t.replace(Regex("""\s+(19|20)\d\d\s*$"""), "").trim()
-        if (t.isBlank()) return emptyList()
-        val out = mutableListOf(t)
-        Regex("""\s+\d{1,2}$""").find(t)?.let {
-            val stripped = t.substring(0, it.range.first).trim()
-            if (stripped.isNotBlank()) out += stripped
-        }
-        return out
-    }
-
-    // Trailer v4 (2026-11-15, user order): trailers in the ORIGINAL
-    // language only — dubbed/localized variants are skipped. An
-    // Arabic-only title gets the poster only — no YouTube query at all;
-    // Latin candidates only, valid only if they contain at least one
-    // [A-Za-z] letter. The pick prefers the exact "official trailer"
-    // first, then any trailer/teaser/PV — and rejects titles carrying
-    // dub markers or non-Latin script. No match = no trailer button.
-    private suspend fun trailerFor(
-        title: String,
-        isSeries: Boolean = false,
-        acceptPv: Boolean = false
-    ): MutableList<TrailerData> {
-        return try {
-            val year = Regex("""(19|20)\d\d""").find(title)?.value
-            val latins = latinTitleCandidates(title)
-                .filter { cand -> cand.any { it in 'A'..'Z' || it in 'a'..'z' } }
-            if (latins.isEmpty()) return mutableListOf()
-            val queries = ArrayList<String>()
-            for (cand in latins) {
-                queries += if (isSeries) "$cand official trailer"
-                else listOfNotNull(cand, year, "official trailer").joinToString(" ")
-            }
-            for (q in queries) {
-                val id = youtubeTrailerId(q, latins, acceptPv) ?: continue
-                return mutableListOf(
-                    TrailerData(
-                        "https://www.youtube.com/watch?v=$id",
-                        "https://www.youtube.com/",
-                        false
-                    )
-                )
-            }
-            mutableListOf()
-        } catch (_: Exception) {
-            mutableListOf()
-        }
-    }
-
-    private suspend fun youtubeTrailerId(
-        query: String,
-        names: List<String>,
-        acceptPv: Boolean = false
-    ): String? {
-        return try {
-            val url = "https://www.youtube.com/results?search_query=" +
-                java.net.URLEncoder.encode(query, "UTF-8")
-            val html = app.get(url, headers = trailerHeaders).text
-            if (html.isBlank()) return null
-            val idRe = Regex(""""videoId":"([A-Za-z0-9_-]{11})"""")
-            val runsRe =
-                Regex(""""title":\{"runs":\[\{"text":"([^"]{3,120})"""")
-            val simpleRe =
-                Regex(""""title":\{"simpleText":"([^"]{3,120})"""")
-            val lcNames = names.map { it.lowercase(java.util.Locale.ROOT) }
-                .filter { it.length >= 3 }
-            if (lcNames.isEmpty()) return null
-            val dubbedMarks = listOf(
-                "dubbed", "dubs", "doublé", "doublage", "dublado",
-                "dublagem", "dublat", "doblado", "doppiato", "zwiastun",
-                "bande-annonce", "bande annonce", "trailer officiel",
-                "officiel", "oficial", "polski", "français", "francais",
-                "russian", "русский", "трейлер", "дубляж", "озвучка",
-                "hindi", "tamil", "telugu", "español", "italiano",
-                "deutsch", "português", "türkçe", "legendado", "vostfr",
-                "in french", "in polish", "in russian"
-            )
-            val dubWordRe = Regex("""\bdub\b""")
-            val isDubbedTitle = { t: String ->
-                val lt = t.lowercase(java.util.Locale.ROOT)
-                dubWordRe.containsMatchIn(lt) ||
-                    dubbedMarks.any { lt.contains(it) }
-            }
-            val hasNonLatinScript = { t: String ->
-                t.any { c ->
-                    (c in '\u0400'..'\u052F') || (c in '\u0600'..'\u06FF') ||
-                    (c in '\u4E00'..'\u9FFF') || (c in '\u3040'..'\u30FF') ||
-                    (c in '\u0590'..'\u05FF')
+    private suspend fun youtubeTrailerId(arabicTitle: String, year: Int?): String? {
+        if (arabicTitle.contains("فاصل اعلاني", ignoreCase = true)) return null
+        val candidates = latinTitleCandidates(arabicTitle)
+        if (candidates.isEmpty()) return null
+        val trailerKeywords = arrayOf("official trailer", "trailer", "teaser", "PV")
+        val dubKeywords = listOf(
+            "dub", "dubbed", "hindi", "hindi dubbed", "urdu", "french",
+            "arabic", "spanish", "telugu", "tamil", "malayalam", "kannada",
+            "bengali", "marathi", "punjabi", "gujarati", "bhojpuri",
+            "english dub", "tamil dubbed", "telugu dubbed", "hindi trailer"
+        )
+        val ytHost = "https://www.youtube.com"
+        for (title in candidates) {
+            for (keyword in trailerKeywords) {
+                try {
+                    val query = "$title $keyword" +
+                        if (year != null) " $year" else ""
+                    val url = "$ytHost/results?search_query=" +
+                        java.net.URLEncoder.encode(query, "UTF-8")
+                    val resp = runCatching { app.get(url, headers = trailerHeaders) }
+                        .getOrNull() ?: continue
+                    val doc = Jsoup.parse(resp.text, url)
+                    val searchString = doc.text()
+                    if (dubKeywords.any {
+                            searchString.contains(it, ignoreCase = true)
+                        }
+                    ) continue
+                    val id = resp.text.let {
+                        Regex(""""videoId":"([a-zA-Z0-9_-]{11})"""")
+                            .find(it)?.groupValues?.getOrNull(1)
+                    } ?: continue
+                    val fullTitle = doc.text().substringBefore(id)
+                    if (dubKeywords.any {
+                            fullTitle.contains(it, ignoreCase = true)
+                        }
+                    ) continue
+                    return id
+                } catch (e: Exception) {
+                    continue
                 }
             }
-            val seen = HashSet<String>()
-            val cands = ArrayList<Pair<String, String>>()
-            for (m in idRe.findAll(html)) {
-                val id = m.groupValues[1]
-                if (!seen.add(id)) continue
-                val end = minOf(html.length, m.range.last + 1200)
-                val window = html.substring(m.range.last, end)
-                val t = runsRe.find(window)?.groupValues?.get(1)
-                    ?: simpleRe.find(window)?.groupValues?.get(1)
-                    ?: continue
-                val lt = t.lowercase(java.util.Locale.ROOT)
-                if (lcNames.none { lt.contains(it) }) continue
-                if (isDubbedTitle(t)) continue
-                if (hasNonLatinScript(t)) continue
-                cands += id to t
-            }
-            for ((id, t) in cands) {
-                if (t.lowercase(java.util.Locale.ROOT)
-                    .contains("official trailer")) return id
-            }
-            for ((id, t) in cands) {
-                val lt = t.lowercase(java.util.Locale.ROOT)
-                if (lt.contains("trailer") || lt.contains("teaser") ||
-                    (acceptPv && t.contains("PV"))) return id
-            }
-            null
-        } catch (_: Exception) {
-            null
         }
-    }
-
-    override suspend fun load(url: String): LoadResponse {
-        // v4 — a diagnostic card tap: render its full line as a
-        // diagnostic page. Never fetched, never throws.
-        if (url.startsWith("faselhdx://diag")) {
-            val full = runCatching {
-                java.net.URLDecoder.decode(
-                    url.substringAfter("faselhdx://diag?d=", ""), "UTF-8"
-                )
-            }.getOrNull().orEmpty()
-            val short = full.substringBefore(" || ").ifBlank { "تشخيص FaselHdx v4" }
-            return newMovieLoadResponse(short, url, TvType.Movie, url) {
-                this.plot = full.ifBlank { "لا توجد بيانات تشخيصية." }
-            }
-        }
-        // v2 — cache the detail text so loadLinks() reuses it instead
-        // of fetching the same page a second time. v3 — bounded fetch.
-        // v4 — a failed detail fetch returns a VISIBLE diagnostic
-        // page instead of a silent throw: the tap must always
-        // produce an outcome the user can see and screenshot.
-        val fetched = fetchPage(url)
-        val code = fetched?.code ?: 0
-        val via = fetched?.via ?: "none"
-        val bytes = fetched?.text?.length ?: 0
-        val rawText = fetched?.takeIf { it.code == 200 }?.text
-        if (rawText == null) {
-            val line = "DIAG v4 | load failed | dev=$devTag | url=$url | code=$code via=$via bytes=$bytes | ${sessionState()}"
-            recordLoad(url, false, line)
-            return newMovieLoadResponse(
-                "تشخيص: تعذر فتح التفاصيل ($code $via)", url, TvType.Movie, url
-            ) {
-                this.plot = line
-            }
-        }
-        cachedDetailUrl = url
-        cachedDetailText = rawText
-        val document = Jsoup.parse(rawText, url)
-        val rawTitle = document.selectFirst("meta[property=\"og:title\"]")?.attr("content")
-            ?: document.title()
-        val title = cleanTitle(rawTitle)
-        if (title.isBlank()) {
-            val line = "DIAG v4 | load no-title | dev=$devTag | url=$url | code=$code via=$via bytes=$bytes"
-            recordLoad(url, false, line)
-            return newMovieLoadResponse(
-                "تشخيص: الصفحة بلا عنوان ($code $via)", url, TvType.Movie, url
-            ) {
-                this.plot = line
-            }
-        }
-        val poster = fixUrlNull(document.selectFirst("meta[property=\"og:image\"]")?.attr("content"))
-        val plot = document.selectFirst("meta[name=\"description\"]")?.attr("content")
-            ?.trim()?.ifBlank { null }
-
-        // A series/anime page lists its episodes as /episodes/ anchors
-        // whose titles carry "الموسم N – الحلقة M" (verified on Pride and
-        // Prejudice: the series page links /episodes/...-الحلقة-1). An
-        // episode page may list its siblings the same way. Walk the page
-        // in document order, tracking the season from the most recent
-        // "الموسم N" heading; episode anchors name their own season
-        // first and fall back to the page's season.
-        val hubSeason = seasonOf(title)
-        val core = title
-            .removePrefix("مسلسل").removePrefix("انمي").removePrefix("أنمي").trim()
-            .replace(Regex("""\s+الموسم\s+.*$"""), "").trim()
-            .replace(Regex("""\s+–\s*الحلقة\s+.*$"""), "")
-            .replace(Regex("""\s+الحلقة\s+.*$"""), "").trim()
-        val episodes = mutableListOf<Episode>()
-        val seenEp = HashSet<String>()
-        val seenSeasonEp = HashSet<Pair<Int, Int>>()
-        var trackedSeason: Int? = null
-        document.select("h1, h2, h3, h4, a[href*=\"/episodes/\"]").forEach { el ->
-            if (el.tagName().startsWith("h")) {
-                seasonOfOrNull(el.text().trim())?.let { trackedSeason = it }
-                return@forEach
-            }
-            val href = fixUrl(el.attr("href"))
-            if (!seenEp.add(href)) return@forEach
-            val epTitle = cleanTitle(el.attr("title").ifBlank { el.text() })
-            if (!epTitle.contains("الحلقة")) return@forEach
-            if (core.isNotBlank() && !epTitle.contains(core, ignoreCase = true)) return@forEach
-            val epNum = Regex("""الحلقة\s+(\d{1,4})""").find(epTitle)?.groupValues?.get(1)?.toIntOrNull()
-            val season = seasonOfOrNull(epTitle) ?: trackedSeason ?: hubSeason
-            if (epNum != null && !seenSeasonEp.add(season to epNum)) return@forEach
-            episodes += newEpisode(href) {
-                this.name = epNum?.let { "الحلقة $it" } ?: epTitle
-                this.season = season
-                this.episode = epNum
-            }
-        }
-        episodes.sortWith(compareBy({ it.season ?: 1 }, { it.episode ?: 0 }))
-
-        recordLoad(
-            url, true,
-            "DIAG v4 | load ok | dev=$devTag | url=$url | code=$code via=$via bytes=$bytes | title=$title | episodes=${episodes.size}"
-        )
-
-        return if (episodes.size >= 2) {
-            newTvSeriesLoadResponse(
-                title, url,
-                if (isAnimeTitle(title)) TvType.Anime else TvType.TvSeries,
-                episodes
-            ) {
-                this.posterUrl = poster
-                this.plot = plot
-                this.trailers = trailerFor(title, isSeries = true, acceptPv = isAnimeTitle(title))
-            }
-        } else {
-            newMovieLoadResponse(
-                title, url,
-                if (isAnimeTitle(title)) TvType.Anime else TvType.Movie,
-                url
-            ) {
-                this.posterUrl = poster
-                this.plot = plot
-                this.trailers = trailerFor(title, isSeries = false, acceptPv = isAnimeTitle(title))
-            }
-        }
-    }
-
-    /**
-     * Extractor-friendly hosts first; unknown shells last (and skipped
-     * entirely when a known host exists).
-     */
-    private fun orderEmbeds(candidates: Collection<String>): List<String> {
-        val priorityHosts = listOf(
-            "vidmoly", "mixdrop", "byse", "hgcloud", "hglink", "streamhg", "doodstream",
-            "streamwish", "uqload", "voe", "filemoon", "streamtape", "vidhide", "earnvids"
-        )
-        val known = candidates.filter { c -> priorityHosts.any { c.contains(it) } }
-        return if (known.isNotEmpty()) known + (candidates - known.toSet())
-            .filter { !it.contains("liiivideo") && !it.contains("minochinos") }
-        else candidates.toList()
-    }
-
-    /**
-     * Scans an embed page's text for a direct media URL (JW-style file:
-     * entries, an ArtPlayer videoUrl constant, or a bare .m3u8/.mp4 URL).
-     */
-    private fun extractDirect(text: String): String? {
-        val clean = text.replace("\\/", "/")
-        Regex("""file\s*:\s*["'](https?://[^"']+)["']""").find(clean)?.let {
-            return it.groupValues[1]
-        }
-        Regex("""videoUrl\s*=\s*"(https?://[^"]+)"""").find(clean)?.let {
-            return it.groupValues[1]
-        }
-        Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(clean)?.let { return it.value }
-        Regex("""https?://[^\s"'<>]+\.mp4[^\s"'<>]*""").find(clean)?.let { return it.value }
         return null
     }
 
-    /** Emits one direct media URL found inside an embed page. */
-    private suspend fun emitDirect(url: String, referer: String, callback: (ExtractorLink) -> Unit) {
-        callback(
-            newExtractorLink(
-                name, name, url,
-                if (url.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-            ) {
-                this.referer = referer
-                this.quality = Qualities.Unknown.value
-                this.headers = mapOf(
-                    "Referer" to referer,
-                    "User-Agent" to browserHeaders.getValue("User-Agent")
-                )
-            }
+    private suspend fun trailerFor(title: String, year: Int?): MutableList<TrailerData> {
+        val id = youtubeTrailerId(title, year) ?: return mutableListOf()
+        return mutableListOf(
+            TrailerData(
+                "https://www.youtube.com/watch?v=$id",
+                "https://www.youtube.com/",
+                false
+            )
         )
     }
 
-    // Dean Edwards packer blocks: eval(function(p,a,c,k,e,d){...}('payload',
-    // radix, count, 'k1|k2|...'.split('|'))). Unpacked, they carry a plain
-    // file:"...master.m3u8" (verified on Brestj's hdup400 player).
-    private val packedRegex = Regex(
-        """eval\(function\(p,a,c,k,e,d\)\{.*?\}\('(.+?)',(\d+),(\d+),'(.+?)'\.split\('\|'\)""",
-        RegexOption.DOT_MATCHES_ALL
+    /**
+     * Plain app.get FIRST (the app's own client, whose shared cookie
+     * jar keeps a solved cf_clearance for later calls). If the page
+     * is a challenge and solving is allowed, retry the SAME path on
+     * the alternative domain with the killer as interceptor
+     * (timeout 120) — the studied repo's exact flow. If the
+     * alternative domain answers a challenge too, retry the MAIN
+     * domain with the killer once (same flow), persist any solved
+     * clearance, and return whatever came back. A failed solve
+     * discards the killer and starts the 60s cooldown; a replayed
+     * clearance answering 403/503 discards the killer too.
+     *
+     * The `via` string tells exactly which path succeeded:
+     * plain / plain+cookie / cookie (a saved clearance was reused)
+     * / solved (the killer solved it) / solved-ret (solved after a
+     * retry) / challenged-tv (TV, never opens a WebView solve).
+     */
+    private suspend fun fetchDoc(
+        url: String,
+        allowSolve: Boolean = true
+    ): FetchResult? {
+        // Retry wrapper for a single plain get with optional headers.
+        suspend fun plainGet(u: String, headers: Map<String, String>): Pair<Int, String>? {
+            val resp = runCatching {
+                app.get(u, headers = headers)
+            }.getOrNull() ?: return null
+            return resp.code to resp.text
+        }
+
+        // 1) Plain first (with the saved clearance if there is one).
+        val saved = persistedCookie()
+        val plainHeaders = if (saved != null) {
+            browserHeaders + mapOf(
+                "Cookie" to saved,
+                "User-Agent" to SOLVED_UA
+            )
+        } else {
+            browserHeaders
+        }
+        val plain = plainGet(url, plainHeaders)
+        if (plain != null) {
+            val (code, text) = plain
+            if (code == 200) {
+                if (isChallengeText(text)) {
+                    // 200 + challenge markers is still a challenge.
+                } else {
+                    return FetchResult(
+                        code, text, if (saved != null) "plain+cookie" else "plain"
+                    )
+                }
+            }
+            // A challenge that arrived as a 403/503 body (or a
+            // challenge-shaped 200): the saved clearance is stale,
+            // so drop it (the next fetch solves fresh).
+            if (isChallengePage(code, text)) {
+                if (saved != null) {
+                    runCatching {
+                        prefs()?.edit()?.remove("cf_cookie")
+                            ?.remove("cf_cookie_ts")?.apply()
+                    }
+                }
+                if (!allowSolve) {
+                    return FetchResult(code, text, "challenged-tv")
+                }
+                val coolMs = solveBlockedUntilMs - System.currentTimeMillis()
+                if (coolMs > 0) {
+                    return FetchResult(code, text, "challenged-cool-${coolMs / 1000}s")
+                }
+            } else if (code == 200) {
+                // 200, not a challenge, but isChallengeText was
+                // true — a challenge-shaped page that slipped
+                // through; treat as a challenge.
+                if (!allowSolve) {
+                    return FetchResult(code, text, "challenged-tv")
+                }
+                val coolMs = solveBlockedUntilMs - System.currentTimeMillis()
+                if (coolMs > 0) {
+                    return FetchResult(code, text, "challenged-cool-${coolMs / 1000}s")
+                }
+            } else if (code >= 400) {
+                // A non-challenge error (404, 500, ...): fail fast
+                // with the code, no solve attempt.
+                return FetchResult(code, text, "plain")
+            }
+            // Otherwise (challenge on plain): fall through to solve.
+        }
+
+        // 2) Solve: the SAME path on the alternative domain with
+        //    the killer (the studied repo's exact retry). Only when
+        //    solving is allowed AND the cooldown is not active.
+        if (allowSolve) {
+            val coolMs = solveBlockedUntilMs - System.currentTimeMillis()
+            if (coolMs <= 0) {
+                val altUrl = if (url.startsWith(mainUrl)) {
+                    alternativeUrl + url.substring(mainUrl.length)
+                } else {
+                    url
+                }
+                val solvedAlt = runCatching {
+                    val resp = app.get(
+                        altUrl,
+                        interceptor = currentKiller(),
+                        timeout = 120
+                    )
+                    resp.code to resp.text
+                }.getOrNull()
+                if (solvedAlt != null) {
+                    val (code, text) = solvedAlt
+                    if (code == 200 && !isChallengeText(text)) {
+                        persistSolvedClearance()
+                        return FetchResult(code, text, "solved")
+                    }
+                    if (isChallengePage(code, text)) {
+                        // The killer's answer was still a challenge:
+                        // its saved clearance is stale, or the solve
+                        // failed — discard the killer.
+                        noteSolveFailed()
+                    } else if (code == 200) {
+                        return FetchResult(code, text, "solved")
+                    }
+                }
+                // 3) One more chance: the MAIN domain with the
+                //    killer (a fresh instance after a discard).
+                val solvedMain = runCatching {
+                    val resp = app.get(
+                        url,
+                        interceptor = currentKiller(),
+                        timeout = 120
+                    )
+                    resp.code to resp.text
+                }.getOrNull()
+                if (solvedMain != null) {
+                    val (code, text) = solvedMain
+                    if (code == 200 && !isChallengeText(text)) {
+                        persistSolvedClearance()
+                        return FetchResult(code, text, "solved-ret")
+                    }
+                    if (isChallengePage(code, text)) {
+                        noteSolveFailed()
+                    }
+                }
+            }
+        }
+
+        // 4) Nothing worked — return the plain result (or null)
+        //    so the caller fails fast with the real code.
+        return plain?.let { (code, text) ->
+            FetchResult(code, text, if (allowSolve) "challenged" else "challenged-tv")
+        }
+    }
+
+    // ---------- main page (the studied repo's 7 sections) ----------
+
+    override val mainPage = mainPageOf(
+        "$mainUrl/all-movies/page/" to "الأفلام",
+        "$mainUrl/movies_top_views/page/" to "الأفلام الأكثر مشاهدة",
+        "$mainUrl/dubbed-movies/page/" to "الأفلام المدبلجة",
+        "$mainUrl/movies_top_imdb/page/" to "الأفلام الأعلى تقييمًا",
+        "$mainUrl/series/page/" to "المسلسلات",
+        "$mainUrl/recent_series/page/" to "المضاف حديثًا",
+        "$mainUrl/anime/page/" to "الأنمي"
     )
 
-    /** Unpacks every packed-JS block in the page; returns the plain texts. */
-    private fun unpackPackedJs(text: String): List<String> {
-        val out = mutableListOf<String>()
-        for (m in packedRegex.findAll(text)) {
-            val payload = m.groupValues[1]
-            val radix = m.groupValues[2].toIntOrNull() ?: continue
-            val count = m.groupValues[3].toIntOrNull() ?: continue
-            if (radix < 2 || radix > 36 || count <= 0 || count > 5000) continue
-            val keywords = m.groupValues[4].split("|")
-            val map = HashMap<String, String>()
-            for (i in 0 until count) {
-                val tok = i.toString(radix)
-                val kw = keywords.getOrNull(i)
-                map[tok] = if (kw.isNullOrEmpty()) tok else kw
-            }
-            out += Regex("""\b\w+\b""").replace(payload) { mr -> map[mr.value] ?: mr.value }
+    /** One card from a div#postList column div — the studied repo's
+     *  exact selectors: div.postDiv a (href), img data-src||src
+     *  (poster), img alt (title), .quality. Type is Movie when
+     *  the title contains "فيلم", else TvSeries. Returns null
+     *  when the card has no URL or no title. */
+    private fun Element.toSearchResult(): SearchResponse? {
+        val url = select("div.postDiv a").attr("href")
+        val poster = select("div.postDiv a div img")
+            .attr("data-src").ifEmpty { select("div.postDiv a div img").attr("src") }
+        val title = select("div.postDiv a div img").attr("alt")
+        if (url.isBlank() || title.isBlank()) return null
+        val clean = title
+            .replace(Regex("""\s+-\s+فاصل إعلاني.*$"""), "")
+            .trim()
+        val qualityRaw = select(".quality").first()?.text() ?: ""
+        val type = if (clean.contains("فيلم")) TvType.Movie else TvType.TvSeries
+        return newMovieSearchResponse(clean, fixUrl(url), type) {
+            this.posterUrl = fixUrlNull(poster)
+            this.quality = searchQualityFromString(qualityRaw)
+            this.posterHeaders = posterCookieHeaders()
         }
-        return out
     }
 
-    /**
-     * Stage 2 (phone-side): fetch an embed page the built-in extractors
-     * couldn't handle and pull the direct file out of it — scanning the raw
-     * page first, then the unpacked form of any packed-JS player config.
-     * Returns true when a link was emitted.
-     */
-    private suspend fun scanEmbed(
-        embed: String,
-        data: String,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val text = fetchPage(embed, data)?.takeIf { it.code == 200 }?.text ?: return false
-        val direct = extractDirect(text)
-            ?: unpackPackedJs(text).firstNotNullOfOrNull { extractDirect(it) }
-            ?: return false
-        if (direct.isBlank()) return false
-        emitDirect(direct, embed, callback)
-        return true
-    }
-
-    /**
-     * Stage 3 (server-side): asks the relay's generic resolver to fetch the
-     * embed page and extract the direct file. Returns the number of links
-     * emitted (0 when the relay yields nothing).
-     */
-    private suspend fun resolveViaRelay(
-        embed: String,
-        data: String,
-        callback: (ExtractorLink) -> Unit
-    ): Int {
-        val relayUrl = "$relayBase/relay/resolve?url=" +
-            java.net.URLEncoder.encode(embed, "UTF-8") +
-            "&ref=" + java.net.URLEncoder.encode(data, "UTF-8")
-        var text: String? = null
-        for (attempt in 1..2) {
-            text = runCatching { app.get(relayUrl).text }.getOrNull()
-            if (text != null) break
-            Thread.sleep(2000)
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val sectionName = request.name
+        val allowSolve = !isTv
+        val url = request.data + page
+        val fetch = fetchDoc(url, allowSolve = allowSolve)
+        val doc = fetch?.let { Jsoup.parse(it.text, url) }
+        val cards = arrayListOf<SearchResponse>()
+        val seen = seenBySection.getOrPut(sectionName) { HashSet() }
+        val seenSeries = seenSeriesBySection.getOrPut(sectionName) { HashSet() }
+        var anchorCount = 0
+        var fresh = 0
+        var skipped = 0
+        var thrown = 0
+        if (page == 1) {
+            seen.clear()
+            seenSeries.clear()
         }
-        val body = text ?: return 0
-        val json = runCatching { JSONObject(body) }.getOrNull() ?: return 0
-        if (!json.optBoolean("ok")) return 0
-        val arr: JSONArray = json.optJSONArray("direct") ?: return 0
-        var emitted = 0
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
-            val link = item.optString("url")
-            if (link.isNotBlank()) {
-                emitDirect(link, embed, callback)
-                emitted++
+        if (doc != null) {
+            val columns = doc.select(
+                "div[id=\"postList\"] div[class=\"col-xl-2 col-lg-2 col-md-3 col-sm-3\"]"
+            )
+            anchorCount = columns.size
+            for (cardEl in columns) {
+                try {
+                    val result = cardEl.toSearchResult() ?: continue
+                    val cardUrl = result.url
+                    if (seen.contains(cardUrl)) {
+                        skipped++
+                        continue
+                    }
+                    if (result.type != TvType.Movie) {
+                        val seriesKey = cardUrl.substringBefore("?").trimEnd('/')
+                        if (seenSeries.contains(seriesKey)) {
+                            skipped++
+                            continue
+                        }
+                        seenSeries.add(seriesKey)
+                    }
+                    seen.add(cardUrl)
+                    cards.add(result)
+                    fresh++
+                } catch (e: Exception) {
+                    thrown++
+                }
             }
         }
-        return emitted
+        val via = fetch?.via ?: "null"
+        val code = fetch?.code ?: -1
+        // A failed section shows ONE compact DIAG card (never a
+        // blank row) so the home is never silently empty and the
+        // failure is readable on the TV and the phone. The card
+        // opens the full diagnostic line (URL + code + path).
+        if (cards.isEmpty()) {
+            val diag = diagUrl(
+                "DIAG v5 | $sectionName | $code $via | " +
+                    "${fetch?.text?.length ?: 0}B | 0 cards | " +
+                    "anchors=$anchorCount thrown=$thrown"
+            )
+            return newHomePageResponse(
+                sectionName,
+                listOf(
+                    newMovieSearchResponse(
+                        "DIAG v5 | $sectionName | $code $via",
+                        diag,
+                        TvType.Movie
+                    ) {
+                        this.posterUrl = null
+                    }
+                ),
+                hasNext = false
+            )
+        }
+        return newHomePageResponse(
+            sectionName,
+            cards,
+            hasNext = fresh > 0
+        )
     }
 
-    // v2 — embed recognition, widened after v1 found zero embeds.
-    // The v1 collector only accepted "/e/" or "/embed" paths and
-    // dropped every same-domain URL, so a player page or a server
-    // button on another path (or in another data attribute) was
-    // invisible. These helpers accept known video hosts by NAME
-    // regardless of path, plus player-shaped paths.
-    private val knownEmbedHosts = listOf(
-        "vidmoly", "mixdrop", "streamwish", "filemoon", "voe", "doodstream",
-        "streamtape", "vidhide", "uqload", "upstream", "vidsrc", "byse",
-        "hgcloud", "hglink", "streamhg", "earnvids", "vidcloud", "ok.ru",
-        "streamlare", "vidoza", "rapidvid", "vidtube", "updown"
-    )
-
-    private fun isKnownEmbedHost(u: String): Boolean {
-        val l = u.lowercase(java.util.Locale.ROOT)
-        return knownEmbedHosts.any { l.contains(it) }
+    override suspend fun search(query: String): List<SearchResponse> {
+        val q = java.net.URLEncoder.encode(query, "UTF-8")
+        val url = "$mainUrl/?s=$q"
+        val fetch = fetchDoc(url, allowSolve = true)
+        val doc = fetch?.let { Jsoup.parse(it.text, url) } ?: return emptyList()
+        val results = arrayListOf<SearchResponse>()
+        val seen = HashSet<String>()
+        val seenSeries = HashSet<String>()
+        val columns = doc.select(
+            "div[id=\"postList\"] div[class=\"col-xl-2 col-lg-2 col-md-3 col-sm-3\"]"
+        )
+        for (cardEl in columns) {
+            try {
+                val result = cardEl.toSearchResult() ?: continue
+                if (!seen.add(result.url)) continue
+                if (result.type != TvType.Movie) {
+                    val seriesKey = result.url.substringBefore("?").trimEnd('/')
+                    if (!seenSeries.add(seriesKey)) continue
+                }
+                results.add(result)
+            } catch (e: Exception) {
+                continue
+            }
+        }
+        return results
     }
 
-    private fun looksLikeEmbed(u: String): Boolean {
-        val l = u.lowercase(java.util.Locale.ROOT)
-        if (isKnownEmbedHost(l)) return true
-        return l.contains("/e/") || l.contains("/embed") || l.contains("/v/") ||
-            l.contains("/f/") || l.contains("/watch") || l.contains("/player") ||
-            l.contains("/play") || l.contains("/server")
+    // ---------- diagnostic helpers ----------
+
+    private fun diagUrl(line: String): String {
+        val encoded = runCatching {
+            java.net.URLEncoder.encode(line, "UTF-8")
+        }.getOrDefault("")
+        return "faselhdx://diag?line=$encoded"
     }
 
-    /** A same-domain URL that is a player/embed page (not a detail or
-     * list page) — the dig stages fetch it and pull the real embed
-     * out of it. */
-    private fun isSameDomainPlayer(u: String): Boolean {
-        if (!u.startsWith(mainUrl)) return false
-        val l = u.lowercase(java.util.Locale.ROOT)
-        if (l.contains("/movies/") || l.contains("/series/") ||
-            l.contains("/episodes/") || l.contains("/anime/") ||
-            l.contains("/main") || l.contains("/page/")
-        ) return false
-        return l.contains("/player") || l.contains("/embed") ||
-            l.contains("/watch") || l.contains("/play") ||
-            l.contains("/server") || l.contains("/video")
+    // ---------- load (the studied repo's selectors) ----------
+
+    override suspend fun load(url: String): LoadResponse? {
+        // Tapping a DIAG card opens the full diagnostic line.
+        if (url.startsWith("faselhdx://diag")) {
+            val line = runCatching {
+                val encoded = url.substringAfter("line=", "")
+                java.net.URLDecoder.decode(encoded, "UTF-8")
+            }.getOrDefault(url)
+            return newMovieLoadResponse("تشخيص FaselHdx v5", url, TvType.Movie, url) {
+                this.plot = line
+                this.posterUrl = null
+            }
+        }
+
+        // The detail page: plain first, solve once on a challenge.
+        // (The user's tap always allows a solve — phone and TV.)
+        val fetch = fetchDoc(url, allowSolve = true)
+        lastLoadUrl = url
+        if (fetch == null || fetch.code != 200 || isChallengeText(fetch.text)) {
+            // A failed detail fetch returns a visible diagnostic page
+            // instead of a silent throw, so a tap always produces a
+            // visible outcome. (v4 lesson: a throw showed nothing.)
+            lastLoadOk = false
+            val line = "تشخيص: تعذر فتح التفاصيل | ${devTag} | " +
+                "code=${fetch?.code ?: -1} via=${fetch?.via ?: "null"} | " +
+                "${fetch?.text?.length ?: 0}B | url=$url"
+            return newMovieLoadResponse(
+                "تشخيص: تعذر فتح التفاصيل",
+                url,
+                TvType.Movie,
+                url
+            ) {
+                this.plot = line
+                this.posterUrl = null
+            }
+        }
+
+        // Cache the detail text for loadLinks() reuse.
+        cachedDetailUrl = url
+        cachedDetailText = fetch.text
+        val doc = Jsoup.parse(fetch.text, url)
+
+        val titleRaw = doc.select("title").text()
+        val title = titleRaw
+            .replace(" - فاصل إعلاني", "")
+            .replace(Regex("""\s+-\s+فاصل إعلاني.*$"""), "")
+            .replace("الموسم الأول|برنامج|فيلم|مترجم|اون لاين|مسلسل|مشاهدة|انمي|أنمي".toRegex(), "")
+            .trim()
+        val clean = cleanTitle(title)
+        val year = Regex("""\b(19|20)\d{2}\b""").find(titleRaw)?.value?.toIntOrNull()
+
+        val singleCols = doc.select(
+            "div[id=\"singleList\"] div[class=\"col-xl-6 col-lg-6 col-md-6 col-sm-6\"]"
+        )
+        var durationMin: Int? = null
+        var tags: List<String>? = null
+        for (col in singleCols) {
+            val txt = col.text()
+            if (txt.contains("مدة") || txt.contains("توقيت")) {
+                durationMin = txt.getIntFromText()
+            }
+            if (txt.contains("تصنيف الفيلم")) {
+                tags = col.select("a").map { it.text().trim() }
+                    .filter { it.isNotBlank() }
+            }
+        }
+        // The year from the <title> wins; the singleList year is
+        // only a fallback when the title has none.
+        val yearFinal = year ?: singleCols.firstOrNull {
+            val t = it.text()
+            t.contains("سنة") || t.contains("موعد")
+        }?.text()?.getIntFromText()?.takeIf { it in 1900..2100 }
+
+        val poster = doc.select("div.posterImg img").attr("src")
+            .ifEmpty { doc.select("div.seasonDiv.active img").attr("data-src") }
+        val synopsis = doc.select("div.singleDesc p").text()
+
+        val isMovie = doc.select("div.epAll").isEmpty()
+        val type = if (isMovie) TvType.Movie
+        else if (isAnimeTitle(title)) TvType.Anime else TvType.TvSeries
+
+        // Recommendations: the column divs (NOT the postDiv divs —
+        // the studied repo selects div.postDiv here, but toSearchResult
+        // looks for a div.postDiv INSIDE the element, so that call
+        // always returns null; selecting the columns fixes it).
+        val recommendations = doc.select(
+            "div[id=\"postList\"] div[class=\"col-xl-2 col-lg-2 col-md-3 col-sm-3\"]"
+        ).mapNotNull {
+            runCatching { it.toSearchResult() }.getOrNull()
+        }.distinctBy { it.url }
+
+        val trailers = if (isMovie) trailerFor(clean, yearFinal) else mutableListOf()
+        lastLoadOk = true
+
+        if (isMovie) {
+            return newMovieLoadResponse(clean, url, type, url) {
+                this.posterUrl = fixUrlNull(poster)
+                this.year = yearFinal
+                this.plot = synopsis.ifBlank { null }
+                this.duration = durationMin
+                this.tags = tags
+                this.recommendations = recommendations
+                this.posterHeaders = posterCookieHeaders()
+                this.trailers = trailers
+            }
+        }
+
+        // A series: episodes from div.epAll a (season from the
+        // active seasonDiv title — ordinals and compounds handled
+        // by seasonOfOrNull), plus every OTHER season: its
+        // div.seasonDiv (not .active) carries "?p=<id>" in its
+        // onclick; fetch $mainUrl/?p=<id> and read its div.epAll a.
+        // The studied repo fetches the seasons in parallel; v5
+        // fetches them sequentially (same fetches, no concurrency
+        // primitives in this repo).
+        val episodes = arrayListOf<Episode>()
+        val activeSeasonTitle = doc.select("div.seasonDiv.active div.title").text()
+        val mainSeason = seasonOfOrNull(activeSeasonTitle) ?: 1
+        for (a in doc.select("div.epAll a")) {
+            val epNum = a.text().getIntFromText()
+            val href = a.attr("href")
+            if (href.isBlank() || epNum == null) continue
+            episodes.add(newEpisode(fixUrl(href)) {
+                this.name = "الحلقة $epNum"
+                this.season = mainSeason
+                this.episode = epNum
+            })
+        }
+        for (seasonDiv in doc.select(
+            "div[id=\"seasonList\"] div[class=\"col-xl-2 col-lg-3 col-md-6\"] div.seasonDiv"
+        )) {
+            if (seasonDiv.hasClass("active")) continue
+            val onclick = seasonDiv.attr("onclick")
+            // The studied repo's ?p= extraction regex always
+            // yields null (it matches the whole prefix, then
+            // strips it, leaving an empty string) — so its
+            // other-season fetch never runs. Read the digits
+            // after ?p= directly, falling back to the first
+            // integer in the onclick.
+            val seasonId = Regex("""[?&]p=(\d+)""").find(onclick)
+                ?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?: onclick.getIntFromText() ?: continue
+            val seasonFetch = fetchDoc(
+                "$mainUrl/?p=$seasonId",
+                allowSolve = true
+            ) ?: continue
+            if (seasonFetch.code != 200 || isChallengeText(seasonFetch.text)) continue
+            val sDoc = Jsoup.parse(seasonFetch.text, "$mainUrl/?p=$seasonId")
+            val seasonTitle = sDoc.select("div.seasonDiv.active div.title").text()
+            val season = seasonOfOrNull(seasonTitle) ?: continue
+            for (a in sDoc.select("div.epAll a")) {
+                val epNum = a.text().getIntFromText()
+                val href = a.attr("href")
+                if (href.isBlank() || epNum == null) continue
+                episodes.add(newEpisode(fixUrl(href)) {
+                    this.name = "الحلقة $epNum"
+                    this.season = season
+                    this.episode = epNum
+                })
+            }
+        }
+        val distinctEpisodes = episodes
+            .distinctBy { Triple(it.season, it.episode, it.data) }
+            .sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
+
+        return newTvSeriesLoadResponse(clean, url, type, distinctEpisodes) {
+            this.duration = durationMin
+            this.posterUrl = fixUrlNull(poster)
+            this.year = yearFinal
+            this.plot = synopsis.ifBlank { null }
+            this.tags = tags
+            this.recommendations = recommendations
+            this.posterHeaders = posterCookieHeaders()
+            this.trailers = trailers
+        }
     }
 
-    private fun isJunkUrl(u: String): Boolean {
-        val l = u.lowercase(java.util.Locale.ROOT)
-        return l.contains("google") || l.contains("facebook") ||
-            l.contains("twitter") || l.contains("telegram") ||
-            l.contains("aglo") || l.contains(".js") || l.contains(".css") ||
-            l.contains(".png") || l.contains(".jpg") || l.contains(".jpeg") ||
-            l.contains(".webp") || l.contains(".gif") || l.contains(".svg") ||
-            l.contains(".ico")
-    }
+    // ---------- loadLinks (the studied repo's extraction, first) ----------
 
     override suspend fun loadLinks(
         data: String,
@@ -1332,246 +997,402 @@ class FaselHdxProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // v4 — a diagnostic page has no playback; show its DEBUG
-        // line instead of fetching a non-URL.
-        if (data.startsWith("faselhdx://diag")) {
-            emitDebug(
-                listOf(
-                    "dev=$devTag",
-                    "diag-page",
-                    "no-playback",
-                    sessionState()
-                ),
-                callback
-            )
-            return true
-        }
-        val diag = mutableListOf<String>()
-        diag += "dev=$devTag"
-        diag += sessionState()
-        // Did load() run for this exact URL, and did it succeed?
-        // (Answers whether the tap reached load() at all.)
-        val loadState = synchronized(diagLock) {
-            if (data == lastLoadUrl) {
-                if (lastLoadOk) "ok" else "fail"
-            } else "miss"
-        }
-        diag += "load=$loadState"
-        // v2 — reuse the detail text load() already fetched (same URL);
-        // fetch only when the cache misses (e.g. a direct play tap).
-        val pageText: String?
-        val pageCode: Int
-        if (data == cachedDetailUrl && cachedDetailText != null) {
-            pageText = cachedDetailText
-            pageCode = 200
-            diag += "cache=hit"
+        val ck = if (persistedCookie() != null) "persisted" else "none"
+        val load = if (lastLoadUrl == data) (if (lastLoadOk) "ok" else "fail") else "no-load"
+        var dl = 0
+        var ifr = 0
+        var m3u8 = 0
+        var fb = 0
+        var scan = 0
+        var relay = 0
+        var embeds = 0
+        var via = "none"
+
+        // The detail page: reuse the cached text from load() when
+        // it is the same URL (one fetch per title, not two).
+        val detailFetch = if (cachedDetailUrl == data && cachedDetailText != null) {
+            via = "cache"
+            FetchResult(200, cachedDetailText!!, "cache")
         } else {
-            val fetched = fetchPage(data, mainUrl)
-            pageCode = fetched?.code ?: 0
-            pageText = fetched?.text
-            if (pageCode == 200 && pageText != null) {
-                cachedDetailUrl = data
-                cachedDetailText = pageText
-            }
-            diag += "cache=miss"
-            if (fetched != null) diag += "cf=${fetched.via}"
+            fetchDoc(data, allowSolve = true)
         }
-        diag += "page=$pageCode"
+        val detailText = detailFetch?.text
+        val doc = detailText?.let { Jsoup.parse(it, data) }
+        val page = detailFetch?.code ?: -1
+        if (doc != null) via = detailFetch?.via ?: via
 
-        // Numeric record id ("رقم الفيلم: #134795" / "رقم المسلسل: #N")
-        // — the key any AJAX/API server lookup would need. Logged so
-        // the next phone DEBUG names it even if the servers stay hidden.
-        val recordId = pageText?.let {
-            Regex("""رقم (?:الفيلم|المسلسل)\s*:\s*#(\d+)""").find(it)?.groupValues?.get(1)
+        // (1) DOWNLOAD — the studied repo's fast path, no WebView:
+        // .downloadLinks a href -> POST it (killer interceptor,
+        // referer mainUrl, timeout 120) -> div.dl-link a href.
+        if (doc != null) {
+            val downloadUrl = doc.select(".downloadLinks a").attr("href")
+            if (downloadUrl.isNotBlank()) {
+                dl = 1
+                val player = runCatching {
+                    app.post(
+                        downloadUrl,
+                        interceptor = currentKiller(),
+                        referer = mainUrl,
+                        timeout = 120
+                    )
+                }.getOrNull()
+                val directLink = player?.let {
+                    Jsoup.parse(it.text, downloadUrl)
+                        .select("div.dl-link a").attr("href")
+                }.orEmpty()
+                if (directLink.isNotBlank()) {
+                    persistSolvedClearance()
+                    callback.invoke(
+                        newExtractorLink(
+                            name,
+                            "$name Download Source",
+                            directLink,
+                            ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = mainUrl
+                            this.quality = Qualities.Unknown.value
+                        }
+                    )
+                    return true
+                }
+            }
         }
-        if (recordId != null) diag += "id=$recordId"
 
-        val candidates = LinkedHashSet<String>()
-        var dataAttrCount = 0
-        var scriptCount = 0
-        var sameCount = 0
-        var serverSectionCount = 0
-        if (pageCode == 200 && pageText != null) {
-            val document = Jsoup.parse(pageText, data)
-            // How many controls sit under the "سيرفرات المشاهدة" heading?
-            // (v1 could not see them at all; this count says whether the
-            // section exists in the HTML and how many servers it holds.)
-            runCatching {
-                val heads = document.select("*:containsOwn(سيرفرات المشاهدة)")
-                val head = heads.lastOrNull()
-                val section = head?.parent() ?: head
-                if (section != null) {
-                    serverSectionCount = section.select("button, a, li, iframe, [data-url], [data-embed-url], [data-src], [onclick]").size
+        // (2) IFRAME — the studied repo's WebView path, only when
+        // the download found nothing: iframe[name="player_iframe"]
+        // src -> WebViewResolver waiting for master.m3u8 ->
+        // M3u8Helper.generateM3u8 -> the HLS links.
+        if (doc != null) {
+            val iframeSrc = doc.select("iframe[name=\"player_iframe\"]").attr("src")
+            if (iframeSrc.isNotBlank()) {
+                ifr = 1
+                val iframeUrl = fixUrl(iframeSrc)
+                val resolved = runCatching {
+                    WebViewResolver(Regex("""master\.m3u8"""))
+                        .resolveUsingWebView(
+                            requestCreator("GET", iframeUrl, referer = mainUrl)
+                        ).first
+                }.getOrNull()
+                val m3u8Url = resolved?.url?.toString()
+                if (m3u8Url != null) {
+                    persistSolvedClearance()
+                    val links = runCatching {
+                        M3u8Helper.generateM3u8(
+                            name,
+                            m3u8Url,
+                            referer = mainUrl
+                        )
+                    }.getOrNull().orEmpty()
+                    for (link in links) {
+                        m3u8++
+                        callback.invoke(link)
+                    }
+                    if (links.isNotEmpty()) return true
                 }
             }
-            diag += "srv=$serverSectionCount"
-            // EVERY data-* attribute on every element: the server URL
-            // may live in data-server / data-link / data-href /
-            // data-video / data-source / data-embed, not just the three
-            // v1 checked. Accept known hosts or player-shaped paths.
-            document.allElements.forEach { el ->
-                el.attributes().forEach { attr ->
-                    if (!attr.key.startsWith("data-")) return@forEach
-                    val u = attr.value.trim()
-                    if (!u.startsWith("http")) return@forEach
-                    if (isJunkUrl(u)) return@forEach
-                    if (u.startsWith(mainUrl)) {
-                        if (isSameDomainPlayer(u)) {
-                            candidates += fixUrl(u)
-                            sameCount++
-                        }
-                        return@forEach
-                    }
-                    if (looksLikeEmbed(u)) {
-                        candidates += fixUrl(u)
-                        dataAttrCount++
-                    }
-                }
-            }
-            diag += "dat=$dataAttrCount"
-            // Iframes: any src, including a same-domain player page
-            // (the dig stages resolve it); only trackers excluded.
-            document.select("iframe[src]").forEach {
-                val src = it.attr("src").trim()
-                if (!src.startsWith("http") || isJunkUrl(src)) return@forEach
-                if (src.startsWith(mainUrl)) {
-                    if (isSameDomainPlayer(src)) {
-                        candidates += fixUrl(src)
-                        sameCount++
-                    }
-                    return@forEach
-                }
-                candidates += fixUrl(src)
-            }
-            // Anchors: known host or player-shaped path (same-domain
-            // player pages included).
-            document.select("a[href]").forEach {
-                val href = it.attr("href").trim()
-                if (!href.startsWith("http") || isJunkUrl(href)) return@forEach
-                if (href.startsWith(mainUrl)) {
-                    if (isSameDomainPlayer(href)) {
-                        candidates += fixUrl(href)
-                        sameCount++
-                    }
-                    return@forEach
-                }
-                if (looksLikeEmbed(href)) candidates += fixUrl(href)
-            }
-            // Server buttons that open the player via onclick.
-            document.select("[onclick]").forEach {
-                val on = it.attr("onclick")
-                Regex("""https?://[^\s"'<>\\]+""").findAll(on).forEach { m ->
-                    val u = m.value
-                    if (isJunkUrl(u)) return@forEach
-                    if (u.startsWith(mainUrl)) {
-                        if (isSameDomainPlayer(u)) {
-                            candidates += fixUrl(u)
-                            sameCount++
-                        }
-                        return@forEach
-                    }
-                    if (looksLikeEmbed(u)) candidates += fixUrl(u)
-                }
-            }
-            // <script> blocks: the server list may be embedded as JSON
-            // or as iframe srcs in JS strings (invisible to the DOM
-            // passes above).
-            document.select("script").forEach { sc ->
-                val js = sc.data()
-                if (js.isBlank()) return@forEach
-                Regex("""https?://[^\s"'<>\\]+""").findAll(js).forEach { m ->
-                    val u = m.value
-                    if (isJunkUrl(u)) return@forEach
-                    if (u.startsWith(mainUrl)) {
-                        if (isSameDomainPlayer(u)) {
-                            candidates += fixUrl(u)
-                            sameCount++
-                        }
-                        return@forEach
-                    }
-                    if (looksLikeEmbed(u)) {
-                        candidates += fixUrl(u)
-                        scriptCount++
-                    }
-                }
-            }
-            diag += "scr=$scriptCount"
-            // Raw URLs in the page body (known host or player-shaped).
-            Regex("""https?://[^\s"'<>\\]+""").findAll(pageText).forEach { m ->
-                val u = m.value
-                if (isJunkUrl(u)) return@forEach
-                if (u.startsWith(mainUrl)) {
-                    if (isSameDomainPlayer(u)) {
-                        candidates += fixUrl(u)
-                        sameCount++
-                    }
-                    return@forEach
-                }
-                if (looksLikeEmbed(u)) candidates += fixUrl(u)
-            }
-            diag += "same=$sameCount"
         }
-        diag += "embeds=${candidates.size}"
 
-        val ordered = orderEmbeds(candidates)
-        // Stage 1: the app's host-based extractors. Each call is
-        // isolated — an extractor that THROWS on a junk candidate must
-        // not abort the whole chain before the dig stages ever run.
-        var found = false
-        val unresolved = mutableListOf<String>()
-        for (embed in ordered) {
-            val ok = runCatching {
-                loadExtractor(embed, data, subtitleCallback, callback)
-            }.getOrDefault(false)
-            if (ok) {
-                found = true
-            } else {
-                unresolved += embed
+        // (3) BRESTJ GENERIC FALLBACK — only when both studied-repo
+        // paths found nothing. The generic sweep: every data-*
+        // attribute, iframe, anchor, onclick, script and raw URL
+        // in the detail page -> ordered candidates -> Stage 1
+        // loadExtractor -> Stage 2 phone-side packed-JS dig ->
+        // Stage 3 relay resolver (max 3 embeds).
+        if (doc != null) {
+            val candidates = arrayListOf<String>()
+            for (el in doc.select("[data-embed-url]")) {
+                val u = el.attr("data-embed-url")
+                if (looksLikeEmbed(u) && !candidates.contains(u)) candidates.add(u)
             }
-        }
-        // Stage 2: dig the direct file out of EVERY unresolved embed page
-        // on the phone itself.
-        var scanned = 0
-        val dugOk = HashSet<String>()
-        for (embed in unresolved) {
-            if (scanEmbed(embed, data, callback)) {
-                scanned++
-                dugOk += embed
-                found = true
+            for (el in doc.select("iframe")) {
+                val src = el.attr("src")
+                if (looksLikeEmbed(src) && !candidates.contains(src)) candidates.add(src)
             }
+            for (el in doc.select("a[href]")) {
+                val href = el.attr("href")
+                if (looksLikeEmbed(href) && !candidates.contains(href)) candidates.add(href)
+            }
+            for (el in doc.select("[onclick]")) {
+                val on = el.attr("onclick")
+                Regex("""https?://[^\s"'<>]+""").findAll(on).forEach {
+                    val u = it.value
+                    if (looksLikeEmbed(u) && !candidates.contains(u)) candidates.add(u)
+                }
+            }
+            for (script in doc.select("script")) {
+                val s = script.data()
+                Regex("""https?://[^\s"'<>]+""").findAll(s).forEach {
+                    val u = it.value.trimEnd('/', '\\')
+                    if (looksLikeEmbed(u) && !candidates.contains(u)) candidates.add(u)
+                }
+            }
+            Regex("""https?://[^\s"'<>]+""").findAll(detailText.orEmpty()).forEach {
+                val u = it.value.trimEnd('/', '\\')
+                if (looksLikeEmbed(u) && !candidates.contains(u)) candidates.add(u)
+            }
+            val ordered = orderEmbeds(candidates).take(8)
+            for (embed in ordered) {
+                embeds++
+                var ok = false
+                // Stage 1: known extractor hosts.
+                ok = runCatching {
+                    var found = false
+                    loadExtractor(embed, data, subtitleCallback) { found = true }
+                    found
+                }.getOrDefault(false)
+                if (ok) return true
+                // Stage 2: phone-side dig of the embed page.
+                val dug = runCatching {
+                    scanEmbed(embed, data, callback)
+                }.getOrDefault(0)
+                scan += dug
+                if (dug > 0) return true
+                // Stage 3: relay resolver.
+                val rel = runCatching {
+                    resolveViaRelay(embed, data, callback)
+                }.getOrDefault(false)
+                if (rel) {
+                    relay++
+                    return true
+                }
+            }
+            fb = ordered.size
         }
-        diag += "scan=$scanned"
-        // Stage 3: the relay server takes the same dig from its side for
-        // whatever is still unresolved.
-        var relayed = 0
-        for (embed in unresolved.filter { it !in dugOk }.take(3)) {
-            relayed += resolveViaRelay(embed, data, callback)
-        }
-        diag += "relay=$relayed"
-        if (relayed > 0) found = true
-        if (!found) {
-            emitDebug(diag, callback)
-            return true
-        }
-        return found
+
+        // Nothing playable was found: one compact DEBUG line.
+        emitDebug(
+            "FaselHdx v5 | dev=$devTag ck=$ck load=$load via=$via page=$page " +
+                "dl=$dl ifr=$ifr m3u8=$m3u8 fb=$fb embeds=$embeds scan=$scan relay=$relay",
+            callback
+        )
+        return false
     }
 
-    /** Emits the collected stage markers as one debug source. The URL is
-     * unroutable on purpose: the player auto-advances to the next mirror
-     * on a source error, so a real test clip could play as if it were
-     * the episode — an unroutable URL fails fast instead. */
-    private suspend fun emitDebug(diag: List<String>, callback: (ExtractorLink) -> Unit) {
-        runCatching {
-            callback(
-                newExtractorLink(
-                    name,
-                    "DEBUG FaselHdx v4 | " + diag.joinToString(" | "),
-                    "https://127.0.0.1/faselhdx-debug.m3u8",
-                    ExtractorLinkType.M3U8
-                ) {
-                    this.quality = Qualities.Unknown.value
-                }
-            )
+    // ---------- Brestj generic fallback helpers ----------
+
+    private val knownEmbedHosts = listOf(
+        "vidhide", "vidhidepro", "filemoon", "streamwish", "dood",
+        "voe", "mixdrop", "streamtape", "upstream", "vidoza",
+        "ok.ru", "vk.com", "dailymotion", "sendvid", "rapidvideo",
+        "mp4upload", "yourupload", "gounlimited", "streamango",
+        "vudeo", "fembed", "feurl", "embedsito", "playhydrax",
+        "vidmoly", "filelions", "streamlare", "vidsrc", "vidcloud",
+        "mcloud", "upcloud", "megacloud", "rabbitstream", "vidstream",
+        "watchsb", "streamsb", "sbembed", "sbplay", "doodstream",
+        "dood.watch", "d0000d", "d000d", "vidguard", "vidsrc.me",
+        "embed.su", "multiembed", "2embed", "smashystream"
+    )
+
+    private fun looksLikeEmbed(url: String): Boolean {
+        val u = url.trim()
+        if (u.isBlank()) return false
+        if (u.startsWith("data:") || u.startsWith("javascript:")) return false
+        if (u.contains("google-analytics") || u.contains("facebook.com") ||
+            u.contains("twitter.com") || u.contains("instagram.com") ||
+            u.contains("whatsapp") || u.contains("telegram.me") ||
+            u.contains("t.me") || u.contains("ads.") ||
+            u.contains("doubleclick") || u.contains("googlesyndication")
+        ) return false
+        if (isSameDomainPlayer(u)) return true
+        if (u.contains(".m3u8") || u.contains(".mp4")) return true
+        if (u.contains("/e/") || u.contains("/embed") || u.contains("/v/") ||
+            u.contains("/watch") || u.contains("/player") || u.contains("/video")
+        ) return true
+        return knownEmbedHosts.any { u.contains(it, ignoreCase = true) }
+    }
+
+    private fun isSameDomainPlayer(url: String): Boolean {
+        return try {
+            val host = java.net.URL(url).host.lowercase()
+            host.contains("faselhds") || host.contains("faselhd") ||
+                host.contains("faselhdx")
+        } catch (e: Exception) {
+            false
         }
+    }
+
+    private fun isJunkUrl(url: String): Boolean {
+        return url.contains("google") || url.contains("facebook") ||
+            url.contains("twitter") || url.contains("instagram") ||
+            url.contains("whatsapp") || url.contains("telegram") ||
+            url.contains("doubleclick") || url.contains("ads.")
+    }
+
+    /** Known extractor hosts first, same-domain players next,
+     *  then direct .m3u8/.mp4, then the rest. */
+    private fun orderEmbeds(urls: List<String>): List<String> {
+        val scored = urls.distinct().map { u ->
+            val host = runCatching { java.net.URL(u).host.lowercase() }.getOrDefault("")
+            val score = when {
+                knownEmbedHosts.any { host.contains(it) } -> 0
+                isSameDomainPlayer(u) -> 1
+                u.contains(".m3u8") || u.contains(".mp4") -> 2
+                u.contains("/e/") || u.contains("/embed") -> 3
+                else -> 4
+            }
+            score to u
+        }
+        return scored.sortedBy { it.first }.map { it.second }
+    }
+
+    /** The Dean-Edwards packed-JS unpacker (the packed() payload
+     *  hides the real stream URL). */
+    private fun unpackPackedJs(script: String): String? {
+        val m = Regex(
+            """eval\(function\(p,a,c,k,e,d\)\{.*?\}\('([^']*)',\s*(\d+),\s*(\d+),\s*'([^']*)'"""
+        ).find(script) ?: return null
+        val p = m.groupValues[1]
+        val a = m.groupValues[2].toIntOrNull() ?: return null
+        val c = m.groupValues[3].toIntOrNull() ?: return null
+        val k = m.groupValues[4].split("|")
+        if (k.isEmpty()) return null
+        val sb = StringBuilder()
+        var i = 0
+        while (i < p.length) {
+            val ch = p[i]
+            if (ch.isLetterOrDigit()) {
+                var j = i
+                while (j < p.length && p[j].isLetterOrDigit()) j++
+                val word = p.substring(i, j)
+                val num = runCatching {
+                    word.toIntOrNull() ?: word.toLongOrNull(36)?.toInt()
+                }.getOrNull()
+                if (num != null && num < k.size && k[num].isNotEmpty()) {
+                    sb.append(k[num])
+                } else {
+                    sb.append(word)
+                }
+                i = j
+            } else {
+                sb.append(ch)
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
+    /** Pull direct stream URLs out of a page's text: JW Player
+     *  "file":, ArtPlayer videoUrl, bare .m3u8/.mp4. */
+    private fun extractDirect(pageText: String): List<String> {
+        val out = arrayListOf<String>()
+        Regex(""""file"\s*:\s*"([^"]+\.(?:m3u8|mp4)[^"]*)"""")
+            .findAll(pageText).forEach {
+                val u = it.groupValues[1].replace("\\/", "/")
+                if (!out.contains(u)) out.add(u)
+            }
+        Regex("""videoUrl\s*:\s*['"]([^'"]+\.(?:m3u8|mp4)[^'"]*)['"]""")
+            .findAll(pageText).forEach {
+                val u = it.groupValues[1].replace("\\/", "/")
+                if (!out.contains(u)) out.add(u)
+            }
+        Regex("""https?://[^\s"'<>\\]+\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?""")
+            .findAll(pageText).forEach {
+                val u = it.value.replace("\\/", "/")
+                if (!out.contains(u)) out.add(u)
+            }
+        return out
+    }
+
+    /** Emit one direct stream URL as an extractor link. The embed
+     *  page is the Referer in BOTH the referer field and the
+     *  headers — some hosts check one, some the other. */
+    private suspend fun emitDirect(
+        url: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val type = if (url.contains(".m3u8")) ExtractorLinkType.M3U8
+        else ExtractorLinkType.VIDEO
+        callback.invoke(
+            newExtractorLink(
+                name,
+                "$name Direct",
+                url,
+                type
+            ) {
+                this.referer = referer
+                this.headers = mapOf("Referer" to referer)
+                this.quality = Qualities.Unknown.value
+            }
+        )
+    }
+
+    /** Phone-side dig of one embed page: the raw page, then the
+     *  unpacked packed-JS, then direct URLs. Returns how many
+     *  links were emitted. */
+    private suspend fun scanEmbed(
+        embedUrl: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ): Int {
+        val fetch = fetchDoc(embedUrl, allowSolve = true) ?: return 0
+        if (fetch.code != 200) return 0
+        var emitted = 0
+        val text = fetch.text
+        for (u in extractDirect(text)) {
+            emitDirect(u, embedUrl, callback)
+            emitted++
+        }
+        if (emitted > 0) return emitted
+        val unpacked = unpackPackedJs(text) ?: return 0
+        for (u in extractDirect(unpacked)) {
+            emitDirect(u, embedUrl, callback)
+            emitted++
+        }
+        return emitted
+    }
+
+    /** Relay resolver: the server-side path for embeds the phone
+     *  cannot dig (max 3 embeds per loadLinks call, counted by
+     *  the caller). */
+    private suspend fun resolveViaRelay(
+        embedUrl: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val relayUrl = "$relayBase/relay/resolve?url=" +
+            java.net.URLEncoder.encode(embedUrl, "UTF-8") +
+            "&ref=" + java.net.URLEncoder.encode(referer, "UTF-8")
+        val resp = runCatching {
+            app.get(relayUrl)
+        }.getOrNull() ?: return false
+        if (resp.code != 200) return false
+        val json = runCatching { JSONObject(resp.text) }.getOrNull() ?: return false
+        val url = json.optString("url", "").ifBlank {
+            json.optString("direct", "")
+        }
+        if (url.isBlank()) return false
+        emitDirect(url, embedUrl, callback)
+        return true
+    }
+
+    /** The DEBUG source: an UNROUTABLE address (never a playable
+     *  test clip — a failed real source falls through to the next
+     *  mirror, and a playable debug link would play as if it were
+     *  the episode). */
+    private suspend fun emitDebug(
+        line: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        callback.invoke(
+            newExtractorLink(
+                name,
+                "DEBUG $line",
+                "https://127.0.0.1/faselhdx-debug.m3u8",
+                ExtractorLinkType.M3U8
+            ) {
+                this.referer = mainUrl
+                this.quality = Qualities.Unknown.value
+            }
+        )
     }
 }
+
+/** The result of one fetch: HTTP code, body text, and the path
+ *  that produced it (plain / plain+cookie / solved / solved-ret /
+ *  challenged / challenged-tv / challenged-cool-Ns / cache). */
+private data class FetchResult(
+    val code: Int,
+    val text: String,
+    val via: String
+)

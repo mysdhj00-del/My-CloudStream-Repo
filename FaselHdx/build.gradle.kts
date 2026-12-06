@@ -1,5 +1,19 @@
 // FaselHdx CloudStream plugin module.
-version = 5
+version = 6
+// v6 is an INSTALL FIX (2026-12-07): v5 would not install in
+// Yumeiro (warning triangle at install — dex failed to load/verify).
+// Dex comparison proved v5 was the first addon in this repo to
+// reference WebViewResolver, M3u8Helper, CloudflareKiller
+// .getCookieHeaders and nicehttp requestCreator — none of them is
+// referenced by ANY addon that installs and works in this host.
+// v6 removes every unproven reference (no WebViewResolver /
+// M3u8Helper / requestCreator / getCookieHeaders / setDuration /
+// setPosterHeaders); the iframe path now fetches the iframe page
+// and emits direct .m3u8/.mp4 links as plain ExtractorLinks, plus
+// loadExtractor on the iframe URL; poster headers are built by
+// hand from the saved clearance. Duration dropped (optional).
+// Also fixed: stage-3 loadExtractor forwarded no link (found=true
+// only) — it now forwards each link to the real callback.
 // v5 is a REBUILD on the WORKING Fassel addon (2026-12-06):
 // alyabroudy1/Abu-Repo, provider FaselHD v12 (status 1). The data
 // layer now targets faselhds.biz (alt: faselhd.club) with the

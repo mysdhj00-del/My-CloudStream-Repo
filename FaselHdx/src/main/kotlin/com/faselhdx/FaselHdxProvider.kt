@@ -1,7 +1,11 @@
 package com.faselhdx
 
+import android.content.Context
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.Episode
-import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
@@ -119,6 +123,39 @@ import org.jsoup.nodes.Element
  *    (CI re-trigger: the first v3 run died on a transient JitPack
  *    404 for the gradle plugin POM, before any code compiled.)
  *    The v2 widened collector and the detail-text cache are kept.
+ *  - v4 (2026-12-06): DIAGNOSTIC version — no fix guess, per the
+ *    panel (duck.ai, 6 models, 2026-12-06) and the v4 probe. On-device
+ *    v3 state (user-corrected): NOTHING shows on the TV; the catalog
+ *    shows ONLY on the phone, and there the LINKS don't work (tap a
+ *    title/play does nothing). The v4 probe found no clean path: the
+ *    root page is a landing page with zero listings, every listing
+ *    path is challenged (403) or unreachable, and the exact
+ *    server-button markup is still unread — so v4 does not encode
+ *    another unproven fix. Instead it surfaces the failure: (1) TV
+ *    and phone paths are SPLIT — the TV home NEVER opens a WebView
+ *    (plain fetch with a saved cookie only) and a failed section
+ *    returns a visible DIAGNOSTIC card naming its URL, HTTP code,
+ *    path taken and byte count, instead of an empty row; (2) Step 0
+ *    diagnostics — a "تشخيص FaselHdx v4" home row (last row) holds
+ *    one card per section with device, path taken, code, bytes,
+ *    challenge-vs-content, anchor/card/fresh counts and the first
+ *    three raw card HTMLs, so the phone itself answers whether
+ *    cards carry a real href or are script-driven; (3) load() never
+ *    fails silently — a failed detail fetch returns a visible
+ *    diagnostic page (URL + code + path taken + bytes) instead of
+ *    throwing; (4) session persistence — a solved clearance is
+ *    saved (cookie + timestamp + user agent) and sent on every
+ *    later plain request, re-solving once on a 403 and retrying
+ *    once. The panel's split is recorded honestly: two models
+ *    refused challenge-bypass steps and one model's plan contained
+ *    errors (a chain it claimed missing already exists here; a
+ *    manifest/activity change that does not apply to a plugin; a
+ *    concurrency primitive this repo forbids; a fabricated
+ *    challenge token that cannot work) — none of those are used.
+ *    The loadLinks DEBUG gains dev=/ck=/load= markers. The user
+ *    reads v4 by screenshotting the home diagnostic row (TV and
+ *    phone) and tapping a title to screenshot what appears (real
+ *    detail page vs diagnostic page).
  *  - Every request carries an Android-Chrome header set.
  *  - No playable DEBUG/test link anywhere: the DEBUG source uses the
  *    unroutable 127.0.0.1 address (the player auto-advances to the next
@@ -201,6 +238,142 @@ class FaselHdxProvider : MainAPI() {
             resetKiller()
             solveBlockedUntilMs = System.currentTimeMillis() + SOLVE_COOLDOWN_MS
         }
+
+        // ---------- v4: device split + Step 0 diagnostics ----------
+
+        /** The user agent every request carries (also saved with a
+         *  solved clearance, per the panel's session-persistence
+         *  point). */
+        private const val SOLVED_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+        /** True on an Android TV / leanback device. The standard
+         *  Android check: UI mode type television, or the leanback
+         *  system feature. Computed once per process. */
+        val isTv: Boolean by lazy {
+            runCatching {
+                val ctx = CloudStreamApp.context ?: return@runCatching false
+                val uiMode = ctx.resources.configuration.uiMode and
+                    Configuration.UI_MODE_TYPE_MASK
+                uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+                    ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+            }.getOrDefault(false)
+        }
+
+        /** Short device tag used in every DEBUG line. */
+        val devTag: String get() = if (isTv) "TV" else "PH"
+
+        /** One home section's Step 0 record: what the fetch
+         *  returned and what the parser found in it. */
+        private data class SectionDiag(
+            val section: String,
+            val url: String,
+            val code: Int,
+            val via: String,
+            val bytes: Int,
+            val challenge: Boolean,
+            val anchors: Int,
+            val cards: Int,
+            val fresh: Int,
+            val samples: List<String>
+        )
+
+        private val diagLock = Any()
+        private val sectionDiags = LinkedHashMap<String, SectionDiag>()
+        private var lastLoadUrl: String? = null
+        private var lastLoadOk: Boolean = false
+        private var lastLoadLine: String = ""
+
+        private fun recordSection(d: SectionDiag) {
+            synchronized(diagLock) { sectionDiags[d.section] = d }
+        }
+
+        private fun recordLoad(url: String, ok: Boolean, line: String) {
+            synchronized(diagLock) {
+                lastLoadUrl = url
+                lastLoadOk = ok
+                lastLoadLine = line
+            }
+        }
+
+        // ---------- v4: session persistence (phone) ----------
+
+        /** A solved clearance lives 30 minutes here; older than
+         *  that it is dropped and the next fetch solves fresh. */
+        private const val COOKIE_TTL_MS = 30 * 60 * 1000L
+
+        private fun prefs(): SharedPreferences? {
+            return runCatching {
+                CloudStreamApp.context?.getSharedPreferences(
+                    "faselhdx_prefs", Context.MODE_PRIVATE
+                )
+            }.getOrNull()
+        }
+
+        /** Save a solved clearance (cookie header + timestamp +
+         *  user agent) so later plain requests can reuse it
+         *  without a new WebView solve. */
+        private fun persistCookie(cookieHeader: String) {
+            runCatching {
+                prefs()?.edit()
+                    ?.putString("cf_cookie", cookieHeader)
+                    ?.putLong("cf_cookie_ts", System.currentTimeMillis())
+                    ?.putString("cf_cookie_ua", SOLVED_UA)
+                    ?.apply()
+            }
+        }
+
+        /** The saved clearance, or null when absent or stale
+         *  (a stale entry is cleared on read). */
+        private fun persistedCookie(): String? {
+            val p = prefs() ?: return null
+            val ts = p.getLong("cf_cookie_ts", 0L)
+            if (ts == 0L) return null
+            if (System.currentTimeMillis() - ts > COOKIE_TTL_MS) {
+                runCatching {
+                    p.edit().remove("cf_cookie").remove("cf_cookie_ts")
+                        .remove("cf_cookie_ua").apply()
+                }
+                return null
+            }
+            return p.getString("cf_cookie", null)
+        }
+
+        private fun clearPersistedCookie() {
+            runCatching {
+                prefs()?.edit()?.remove("cf_cookie")?.remove("cf_cookie_ts")
+                    ?.remove("cf_cookie_ua")?.apply()
+            }
+        }
+
+        /** The clearance the current killer holds for this host,
+         *  as one Cookie header value — the proven repo pattern
+         *  (Wecima2 / Cima4y poster headers). */
+        private fun killerCookieHeader(host: String): String? {
+            val cookies = killer?.savedCookies?.get(host) ?: return null
+            if (cookies.isEmpty()) return null
+            return cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        }
+
+        /** Short session state for the DEBUG lines: persisted
+         *  cookie present, cooldown active, killer holds a
+         *  clearance for the site host. */
+        private fun sessionState(): String {
+            val ck = if (persistedCookie() != null) "persisted" else "none"
+            val cool = if (System.currentTimeMillis() < solveBlockedUntilMs) "cool" else "open"
+            val kl = if (killer?.savedCookies?.containsKey("www.faselhd.cc") == true) "held" else "none"
+            return "ck=$ck cool=$cool killer=$kl"
+        }
+
+        /** True when a response body is a challenge page rather
+         *  than real site content. */
+        private fun isChallengeText(text: String): Boolean {
+            return text.contains("Just a moment", ignoreCase = true) ||
+                text.contains("challenges.cloudflare.com", ignoreCase = true) ||
+                text.contains("Attention Required", ignoreCase = true) ||
+                text.contains("cf-chl", ignoreCase = true) ||
+                text.contains("Verify you are human", ignoreCase = true) ||
+                text.contains("التحقق من أنك إنسان", ignoreCase = true)
+        }
     }
 
     // Detail page cache (v2): load() and loadLinks() used to fetch the
@@ -210,7 +383,7 @@ class FaselHdxProvider : MainAPI() {
     private var cachedDetailText: String? = null
 
     private val browserHeaders = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        "User-Agent" to SOLVED_UA,
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
         "Accept-Language" to "ar-EG,ar;q=0.9,en-US;q=0.8,en;q=0.7",
         "sec-ch-ua" to "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Google Chrome\";v=\"120\"",
@@ -232,17 +405,22 @@ class FaselHdxProvider : MainAPI() {
 
     /** A single bounded OkHttp call (25s wall clock, including any
      *  WebView solve inside the interceptor). Blocking execute, the
-     *  same pattern Wecima2 uses for its search client. */
+     *  same pattern Wecima2 uses for its search client. `cookie`
+     *  is a saved clearance, sent only on the plain client — the
+     *  killer client replays its own saved cookies through its
+     *  interceptor, so sending one there too would double it. */
     private fun rawFetch(
         client: okhttp3.OkHttpClient,
         url: String,
-        referer: String?
+        referer: String?,
+        cookie: String? = null
     ): FetchResult {
         val req = okhttp3.Request.Builder()
             .url(url)
             .apply {
                 browserHeaders.forEach { (k, v) -> header(k, v) }
                 if (referer != null) header("Referer", referer)
+                if (cookie != null) header("Cookie", cookie)
             }
             .build()
         client.newCall(req).execute().use { res ->
@@ -261,25 +439,47 @@ class FaselHdxProvider : MainAPI() {
     }
 
     /**
-     * v3 — EVERY site fetch goes through here.
-     *  1. The current killer already holds this host's clearance:
-     *     replay it straight through (no solve, no plain probe). A
-     *     403/503 answer means the clearance went stale — the
-     *     library never re-solves once savedCookies is set, so the
-     *     killer is discarded here and the next fetch solves fresh.
-     *  2. Solve cooldown (a solve failed recently): plain fetch
-     *     only, fast — one stuck solve cannot poison the home load.
-     *  3. Plain first: many responses arrive with no challenge at
-     *     all, so no solve is spent. Only a real CF challenge
-     *     triggers ONE bounded (25s) solve attempt.
-     *  4. A failed solve discards the killer and starts the
-     *     cooldown; the caller gets null and fails fast instead of
-     *     hanging the request.
-     * Returns null only on a transport error/timeout or a failed
-     * solve; any HTTP answer (including a plain 404) is returned.
+     * v4 — EVERY site fetch goes through here.
+     *  TV (allowSolve = false): plain fetch only, with the saved
+     *  clearance when one is fresh — the WebView is NEVER opened
+     *  from the TV home. A failure is returned as-is (code +
+     *  path taken) so the caller can show it, never a hang.
+     *  Phone (allowSolve = true):
+     *   1. The killer already holds this host's clearance:
+     *      replay it straight through. A 200 persists the
+     *      clearance for later requests; a 403/503 means it went
+     *      stale — the killer is discarded and ONE fresh solve
+     *      is attempted (re-solve once on a 403, then retry
+     *      once).
+     *   2. Solve cooldown: plain fetch only, with the saved
+     *      clearance when fresh.
+     *   3. Plain first with the saved clearance: a 200 with it
+     *      returns via "persisted" (no solve spent); a 200
+     *      without one returns via "plain".
+     *   4. Only a real CF challenge triggers ONE bounded (25s)
+     *      solve attempt; a 200 persists the new clearance.
+     *  A failed solve discards the killer and starts the
+     *  cooldown; the caller gets null and fails fast instead of
+     *  hanging. Returns null only on a transport error/timeout
+     *  or a failed solve; any HTTP answer is returned.
      */
-    private fun fetchPage(url: String, referer: String? = null): FetchResult? {
+    private fun fetchPage(
+        url: String,
+        referer: String? = null,
+        allowSolve: Boolean = true
+    ): FetchResult? {
         val host = runCatching { java.net.URI(url).host }.getOrNull()
+        val saved = persistedCookie()
+
+        // TV: no WebView, ever. Plain (with the saved clearance
+        // when fresh) or nothing.
+        if (!allowSolve) {
+            val r = runCatching {
+                rawFetch(plainClient, url, referer, saved)
+            }.getOrNull() ?: return null
+            return r.copy(via = if (saved != null) "tv-persisted" else "tv-plain")
+        }
+
         val k = killer
         if (host != null && k != null && k.savedCookies.containsKey(host)) {
             val r = runCatching { rawFetch(getKillerClient(), url, referer) }.getOrNull()
@@ -287,22 +487,45 @@ class FaselHdxProvider : MainAPI() {
                 noteSolveFailed()
                 return null
             }
+            if (r.code == 200) {
+                killerCookieHeader(host)?.let { persistCookie(it) }
+                return r.copy(via = "cookie")
+            }
             if (r.code == 403 || r.code == 503) {
+                // Stale clearance: discard it AND the saved one,
+                // then ONE fresh solve (re-solve once, retry once).
+                resetKiller()
+                clearPersistedCookie()
+                val fresh = runCatching {
+                    rawFetch(getKillerClient(), url, referer)
+                }.getOrNull()
+                if (fresh?.code == 200) {
+                    killerCookieHeader(host)?.let { persistCookie(it) }
+                    return fresh.copy(via = "solved")
+                }
                 noteSolveFailed()
-                return r.copy(via = "stale")
+                return null
             }
             return r.copy(via = "cookie")
         }
         if (System.currentTimeMillis() < solveBlockedUntilMs) {
-            return runCatching { rawFetch(plainClient, url, referer) }.getOrNull()
-                ?.copy(via = "cool")
+            val r = runCatching {
+                rawFetch(plainClient, url, referer, saved)
+            }.getOrNull() ?: return null
+            return r.copy(via = if (saved != null) "cool-persisted" else "cool")
         }
-        val plain = runCatching { rawFetch(plainClient, url, referer) }.getOrNull()
-            ?: return null
-        if (plain.code == 200) return plain.copy(via = "plain")
+        val plain = runCatching {
+            rawFetch(plainClient, url, referer, saved)
+        }.getOrNull() ?: return null
+        if (plain.code == 200) {
+            return plain.copy(via = if (saved != null) "persisted" else "plain")
+        }
         if (!isCfChallenge(plain.code, plain.text)) return plain.copy(via = "plain")
         val solved = runCatching { rawFetch(getKillerClient(), url, referer) }.getOrNull()
-        if (solved?.code == 200) return solved.copy(via = "solved")
+        if (solved?.code == 200) {
+            if (host != null) killerCookieHeader(host)?.let { persistCookie(it) }
+            return solved.copy(via = "solved")
+        }
         noteSolveFailed()
         return null
     }
@@ -314,6 +537,10 @@ class FaselHdxProvider : MainAPI() {
         "$mainUrl/series" to "المسلسلات",
         "$mainUrl/episodes" to "الحلقات",
         "$mainUrl/anime" to "الأنمي",
+        // v4 — diagnostic row, LAST: no fetch, its cards are built
+        // from the Step 0 records the five sections above left
+        // behind (sequential home, so it runs after them).
+        "$mainUrl/diag" to "تشخيص FaselHdx v4",
     )
 
     // Per-section set of card URLs already emitted, so sideways scrolling
@@ -516,15 +743,126 @@ class FaselHdxProvider : MainAPI() {
 
     // ---------- API ----------
 
+    // ---------- v4: diagnostic cards ----------
+
+    /** Encodes a full diagnostic line into a card URL. load()
+     *  intercepts the faselhdx://diag scheme and renders it as a
+     *  diagnostic page — the URL is never fetched. */
+    private fun diagUrl(fullLine: String): String {
+        return "faselhdx://diag?d=" +
+            java.net.URLEncoder.encode(fullLine, "UTF-8")
+    }
+
+    /** One diagnostic card: a compact title the user can read on
+     *  the home screen; the full line rides in the URL and is
+     *  shown by load() when the card is tapped. */
+    private fun diagCard(title: String, fullLine: String): SearchResponse {
+        return newMovieSearchResponse(title, diagUrl(fullLine), TvType.Movie) {
+            this.posterUrl = null
+        }
+    }
+
+    /** The first three raw card anchors of a listing page, each
+     *  truncated: the panel's href check — do the cards carry a
+     *  real href, or are they script-driven with no anchor for
+     *  the parser to find? */
+    private fun firstCardSamples(document: Document): List<String> {
+        val out = ArrayList<String>()
+        document.select("a[href]").forEach { a ->
+            if (out.size >= 3) return@forEach
+            val raw = a.attr("href").trim()
+            if (raw.isBlank()) return@forEach
+            val fixed = fixUrl(raw)
+            val isDetail = fixed.contains("/movies/") || fixed.contains("/series/") ||
+                fixed.contains("/episodes/") || fixed.contains("/anime/")
+            if (!isDetail || fixed.contains("#")) return@forEach
+            val html = a.outerHtml().replace(Regex("""\s+"""), " ").trim()
+            out += html.take(100)
+        }
+        return out
+    }
+
+    /** The compact Step 0 line for one section (home card title)
+     *  and the full line (diagnostic page body). */
+    private fun sectionDiagLines(d: SectionDiag): Pair<String, String> {
+        val short = "DIAG v4 | $devTag | ${d.section} | ${d.code} ${d.via} | ${d.bytes}B | a${d.anchors} c${d.cards} f${d.fresh}"
+        val full = "$short || url=${d.url} || challenge=${d.challenge} || ${sessionState()} || samples=${d.samples.joinToString(" ~ ")}"
+        return short to full
+    }
+
+    /** Cards for the diagnostic home row: one per attempted
+     *  section (full Step 0 line), one session card, and the last
+     *  load() outcome when one exists. */
+    private fun buildDiagSectionCards(): List<SearchResponse> {
+        val diags: List<SectionDiag>
+        val loadLine: String
+        synchronized(diagLock) {
+            diags = sectionDiags.values.toList()
+            loadLine = lastLoadLine
+        }
+        if (diags.isEmpty() && loadLine.isBlank()) {
+            return listOf(
+                diagCard(
+                    "DIAG v4 | $devTag | no data yet",
+                    "DIAG v4 | $devTag | no section fetched yet — open the home rows first, then return here. || ${sessionState()}"
+                )
+            )
+        }
+        val out = ArrayList<SearchResponse>()
+        for (d in diags) {
+            val (short, full) = sectionDiagLines(d)
+            out += diagCard(short, full)
+        }
+        out += diagCard(
+            "DIAG v4 | $devTag | session | ${sessionState()}",
+            "DIAG v4 | $devTag | session || ${sessionState()} || killer-held=${killer?.savedCookies?.containsKey("www.faselhd.cc") == true}"
+        )
+        if (loadLine.isNotBlank()) {
+            out += diagCard(loadLine.take(120), loadLine)
+        }
+        return out
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        // v4 — diagnostic row: no fetch, cards from the Step 0 store.
+        if (request.data.endsWith("/diag")) {
+            return newHomePageResponse(
+                request.name, buildDiagSectionCards(), hasNext = false
+            )
+        }
         // WordPress pagination: /movies/page/2/ (verified live).
         val base = request.data.trimEnd('/')
         val url = if (page <= 1) request.data else "$base/page/$page/"
-        // v3 — bounded fetch: a failed section fails fast (empty
-        // row) instead of hanging the home on a stuck CF solve.
-        val text = fetchPage(url)?.takeIf { it.code == 200 }?.text
-            ?: return newHomePageResponse(request.name, emptyList(), hasNext = false)
+        // v4 — the TV home NEVER opens a WebView; the phone path
+        // solves once and reuses the saved clearance. A failed
+        // section returns a VISIBLE diagnostic card, never an
+        // empty row.
+        val fetched = fetchPage(url, allowSolve = !isTv)
+        val code = fetched?.code ?: 0
+        val via = fetched?.via ?: "none"
+        val bytes = fetched?.text?.length ?: 0
+        val text = fetched?.takeIf { it.code == 200 }?.text
+        if (text == null) {
+            val challenge = fetched?.text?.let { isChallengeText(it) } ?: false
+            val d = SectionDiag(
+                request.name, url, code, via, bytes, challenge, 0, 0, 0, emptyList()
+            )
+            recordSection(d)
+            val (short, full) = sectionDiagLines(d)
+            return newHomePageResponse(
+                request.name, listOf(diagCard(short, full)), hasNext = false
+            )
+        }
         val document = Jsoup.parse(text, url)
+        val samples = firstCardSamples(document)
+        val anchors = document.select("a[href]").count { a ->
+            val raw = a.attr("href").trim()
+            if (raw.isBlank()) return@count false
+            val href = fixUrl(raw)
+            (href.contains("/movies/") || href.contains("/series/") ||
+                href.contains("/episodes/") || href.contains("/anime/")) &&
+                !href.contains("#")
+        }
         val items = document.parseCards()
         val seen = seenBySection.getOrPut(request.data) { HashSet() }
         val seenSeries = seenSeriesBySection.getOrPut(request.data) { HashSet() }
@@ -542,6 +880,12 @@ class FaselHdxProvider : MainAPI() {
             ) return@filter false
             true
         }
+        recordSection(
+            SectionDiag(
+                request.name, url, code, via, bytes,
+                isChallengeText(text), anchors, items.size, fresh.size, samples
+            )
+        )
         return newHomePageResponse(request.name, fresh, hasNext = fresh.isNotEmpty())
     }
 
@@ -682,17 +1026,53 @@ class FaselHdxProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
+        // v4 — a diagnostic card tap: render its full line as a
+        // diagnostic page. Never fetched, never throws.
+        if (url.startsWith("faselhdx://diag")) {
+            val full = runCatching {
+                java.net.URLDecoder.decode(
+                    url.substringAfter("faselhdx://diag?d=", ""), "UTF-8"
+                )
+            }.getOrNull().orEmpty()
+            val short = full.substringBefore(" || ").ifBlank { "تشخيص FaselHdx v4" }
+            return newMovieLoadResponse(short, url, TvType.Movie, url) {
+                this.plot = full.ifBlank { "لا توجد بيانات تشخيصية." }
+            }
+        }
         // v2 — cache the detail text so loadLinks() reuses it instead
         // of fetching the same page a second time. v3 — bounded fetch.
-        val rawText = fetchPage(url)?.takeIf { it.code == 200 }?.text
-            ?: throw ErrorLoadingException("No page")
+        // v4 — a failed detail fetch returns a VISIBLE diagnostic
+        // page instead of a silent throw: the tap must always
+        // produce an outcome the user can see and screenshot.
+        val fetched = fetchPage(url)
+        val code = fetched?.code ?: 0
+        val via = fetched?.via ?: "none"
+        val bytes = fetched?.text?.length ?: 0
+        val rawText = fetched?.takeIf { it.code == 200 }?.text
+        if (rawText == null) {
+            val line = "DIAG v4 | load failed | dev=$devTag | url=$url | code=$code via=$via bytes=$bytes | ${sessionState()}"
+            recordLoad(url, false, line)
+            return newMovieLoadResponse(
+                "تشخيص: تعذر فتح التفاصيل ($code $via)", url, TvType.Movie, url
+            ) {
+                this.plot = line
+            }
+        }
         cachedDetailUrl = url
         cachedDetailText = rawText
         val document = Jsoup.parse(rawText, url)
         val rawTitle = document.selectFirst("meta[property=\"og:title\"]")?.attr("content")
             ?: document.title()
         val title = cleanTitle(rawTitle)
-        if (title.isBlank()) throw ErrorLoadingException("No title")
+        if (title.isBlank()) {
+            val line = "DIAG v4 | load no-title | dev=$devTag | url=$url | code=$code via=$via bytes=$bytes"
+            recordLoad(url, false, line)
+            return newMovieLoadResponse(
+                "تشخيص: الصفحة بلا عنوان ($code $via)", url, TvType.Movie, url
+            ) {
+                this.plot = line
+            }
+        }
         val poster = fixUrlNull(document.selectFirst("meta[property=\"og:image\"]")?.attr("content"))
         val plot = document.selectFirst("meta[name=\"description\"]")?.attr("content")
             ?.trim()?.ifBlank { null }
@@ -734,6 +1114,11 @@ class FaselHdxProvider : MainAPI() {
             }
         }
         episodes.sortWith(compareBy({ it.season ?: 1 }, { it.episode ?: 0 }))
+
+        recordLoad(
+            url, true,
+            "DIAG v4 | load ok | dev=$devTag | url=$url | code=$code via=$via bytes=$bytes | title=$title | episodes=${episodes.size}"
+        )
 
         return if (episodes.size >= 2) {
             newTvSeriesLoadResponse(
@@ -947,7 +1332,31 @@ class FaselHdxProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        // v4 — a diagnostic page has no playback; show its DEBUG
+        // line instead of fetching a non-URL.
+        if (data.startsWith("faselhdx://diag")) {
+            emitDebug(
+                listOf(
+                    "dev=$devTag",
+                    "diag-page",
+                    "no-playback",
+                    sessionState()
+                ),
+                callback
+            )
+            return true
+        }
         val diag = mutableListOf<String>()
+        diag += "dev=$devTag"
+        diag += sessionState()
+        // Did load() run for this exact URL, and did it succeed?
+        // (Answers whether the tap reached load() at all.)
+        val loadState = synchronized(diagLock) {
+            if (data == lastLoadUrl) {
+                if (lastLoadOk) "ok" else "fail"
+            } else "miss"
+        }
+        diag += "load=$loadState"
         // v2 — reuse the detail text load() already fetched (same URL);
         // fetch only when the cache misses (e.g. a direct play tap).
         val pageText: String?
@@ -1156,7 +1565,7 @@ class FaselHdxProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     name,
-                    "DEBUG FaselHdx v3 | " + diag.joinToString(" | "),
+                    "DEBUG FaselHdx v4 | " + diag.joinToString(" | "),
                     "https://127.0.0.1/faselhdx-debug.m3u8",
                     ExtractorLinkType.M3U8
                 ) {

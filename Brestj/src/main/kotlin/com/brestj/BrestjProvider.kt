@@ -21,6 +21,7 @@ import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
@@ -31,16 +32,34 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * Brestj (prstej.lat — the site moved from brstej.com, new template
+ * Brestj (brstejj.hair — the site moved from prstej.lat, template
  * "prestige-theme-v14") provider for CloudStream 3.
+ *
+ * v13 (2026-12-21, Mohamed: no catalog): prstej.lat now redirects to
+ * brstejj.hair (paths preserved) and detail pages were renamed
+ * video.php?vid= -> watch1.php?vid=, so parseCards found zero cards
+ * in every section. Verified live: same template/catalog, same card
+ * split-anchor markup, same play.php?vid= server list (data-embed-url
+ * buttons: hdup400, film77, hd-vk, ok.ru), same packed-JS -> vhdup200
+ * master.m3u8 chain (traced on Siccin 9, vid=a1e31cd95). Series
+ * categories gained a hub view: cat03.php?cat=<slug>&type=series lists
+ * series2.php?id= hub cards; a hub page lists its episodes as
+ * watch1.php anchors ("الحلقة N" under "الموسم N" headings). Series
+ * sections now use the hub lists (one card per series by construction);
+ * added prss7-2025 + tv4-2024 from the site menu; dropped anime1
+ * (أفلام أنمي), which is genuinely empty on the new site. watch1/play
+ * pages intermittently answer a Cloudflare challenge to non-browser
+ * clients, so detail/play fetches fall back to CloudflareKiller on a
+ * 403/challenge response only (home sections stay plain). The DEBUG
+ * source is now unroutable (127.0.0.1), never a playable test clip.
  *
  * Built against the live structure verified on 2026-10-15, re-verified
  * 2026-11-12 after the move. Brestj runs the same PHP template family
- * as MyCima (video.php?vid={id} for movies AND episodes; an episode
+ * as MyCima (watch1.php?vid={id} for movies AND episodes; an episode
  * page lists its series' sibling episodes as titled anchors; listings
  * are cat03.php?cat={slug} and new-videos.php, paginating with
  * &page={n}; search is search.php?keywords={q}). Cards are SPLIT
- * across several anchors sharing one video.php URL — a photo anchor
+ * across several anchors sharing one watch1.php URL — a photo anchor
  * (img, duration text, aria-label), a title anchor (clean text, no
  * img) and a detail anchor ("للمشاهدة ←") — so parseCards groups
  * anchors by URL and merges poster + title per card.
@@ -62,7 +81,7 @@ import org.jsoup.nodes.Element
  * - Every request carries an Android-Chrome header set.
  */
 class BrestjProvider : MainAPI() {
-    override var mainUrl = "https://prstej.lat"
+    override var mainUrl = "https://brstejj.hair"
     override var name = "Brestj"
     override var lang = "ar"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
@@ -79,30 +98,54 @@ class BrestjProvider : MainAPI() {
         "Upgrade-Insecure-Requests" to "1"
     )
 
-    // Sections mirror the site's own category menu.
+    // v13: watch1/play pages intermittently answer a Cloudflare
+    // challenge to non-browser clients (listings/search/hubs pass).
+    // Plain fetch first; the killer is only a fallback on a real
+    // challenge response, never on home sections.
+    private val cloudflareKiller by lazy { CloudflareKiller() }
+
+    private suspend fun fetchPage(
+        url: String,
+        referer: String? = null
+    ): com.lagradost.nicehttp.NiceResponse? {
+        val plain = runCatching {
+            app.get(url, headers = browserHeaders, referer = referer)
+        }.getOrNull()
+        val challenged = plain == null || plain.code == 403 || plain.code == 503 ||
+            plain.document.title().contains("Just a moment")
+        if (!challenged) return plain
+        val solved = runCatching {
+            app.get(url, headers = browserHeaders, referer = referer, interceptor = cloudflareKiller)
+        }.getOrNull()
+        return solved ?: plain
+    }
+
+    // Sections mirror the site's own category menu. Series sections use
+    // the hub list (&type=series) so each card is one series.
     override val mainPage = mainPageOf(
         "$mainUrl/new-videos.php" to "المضاف حديثا",
         "$mainUrl/cat03.php?cat=aflamajnby3-2024" to "أفلام أجنبية",
         "$mainUrl/cat03.php?cat=aflam02-2024" to "أفلام عربية",
         "$mainUrl/cat03.php?cat=turkish3-movies2024" to "أفلام تركية",
         "$mainUrl/cat03.php?cat=hindi1-moviess" to "أفلام هندية",
-        "$mainUrl/cat03.php?cat=anime1" to "أفلام أنمي",
-        "$mainUrl/cat03.php?cat=english1-2025" to "مسلسلات أجنبية",
-        "$mainUrl/cat03.php?cat=arab8-2025" to "مسلسلات عربية",
-        "$mainUrl/cat03.php?cat=ty9-2025" to "مسلسلات تركية",
-        "$mainUrl/cat03.php?cat=asia" to "مسلسلات آسيوية",
-        "$mainUrl/cat03.php?cat=2ind2-2025" to "مسلسلات هندية",
-        "$mainUrl/cat03.php?cat=5a7-2024" to "مسلسلات خليجية",
-        "$mainUrl/cat03.php?cat=anmei" to "مسلسلات أنمي",
-        "$mainUrl/cat03.php?cat=ramdan2026" to "مسلسلات رمضان 2026",
-        "$mainUrl/cat03.php?cat=rm42-2022" to "مسلسلات رمضان 2022",
         "$mainUrl/cat03.php?cat=movies2-2224" to "أحدث الأفلام",
-        "$mainUrl/cat03.php?cat=syy5-2025" to "مسلسلات شامية",
-        "$mainUrl/cat03.php?cat=eg8-2025" to "مسلسلات مصرية",
-        "$mainUrl/cat03.php?cat=rmdan31-2021" to "مسلسلات رمضان 2021",
-        "$mainUrl/cat03.php?cat=ramda1-2023" to "مسلسلات رمضان 2023",
-        "$mainUrl/cat03.php?cat=ramdan1-2024" to "مسلسلات رمضان 2024",
-        "$mainUrl/cat03.php?cat=ramadan2-2025" to "مسلسلات رمضان 2025",
+        "$mainUrl/cat03.php?cat=prss7-2025&type=series" to "مسلسلات برستيج",
+        "$mainUrl/cat03.php?cat=english1-2025&type=series" to "مسلسلات أجنبية",
+        "$mainUrl/cat03.php?cat=arab8-2025&type=series" to "مسلسلات عربية",
+        "$mainUrl/cat03.php?cat=ty9-2025&type=series" to "مسلسلات تركية",
+        "$mainUrl/cat03.php?cat=asia&type=series" to "مسلسلات آسيوية",
+        "$mainUrl/cat03.php?cat=2ind2-2025&type=series" to "مسلسلات هندية",
+        "$mainUrl/cat03.php?cat=5a7-2024&type=series" to "مسلسلات خليجية",
+        "$mainUrl/cat03.php?cat=anmei&type=series" to "مسلسلات أنمي",
+        "$mainUrl/cat03.php?cat=syy5-2025&type=series" to "مسلسلات شامية",
+        "$mainUrl/cat03.php?cat=eg8-2025&type=series" to "مسلسلات مصرية",
+        "$mainUrl/cat03.php?cat=tv4-2024&type=series" to "برامج ومنوعات تلفزيونية",
+        "$mainUrl/cat03.php?cat=ramdan2026&type=series" to "مسلسلات رمضان 2026",
+        "$mainUrl/cat03.php?cat=ramadan2-2025&type=series" to "مسلسلات رمضان 2025",
+        "$mainUrl/cat03.php?cat=ramdan1-2024&type=series" to "مسلسلات رمضان 2024",
+        "$mainUrl/cat03.php?cat=ramda1-2023&type=series" to "مسلسلات رمضان 2023",
+        "$mainUrl/cat03.php?cat=rm42-2022&type=series" to "مسلسلات رمضان 2022",
+        "$mainUrl/cat03.php?cat=rmdan31-2021&type=series" to "مسلسلات رمضان 2021",
         "$mainUrl/cat03.php?cat=wait" to "حلقات التجهيز",
     )
 
@@ -144,11 +187,12 @@ class BrestjProvider : MainAPI() {
         if (text.isBlank()) return true
         if (Regex("""^\d+:\d+(:\d+)?$""").matches(text)) return true
         if (text.contains("للمشاهدة")) return true
+        if (text == "الحلقات ←" || text == "شاهد الآن" || text == "▶ شاهد الآن") return true
         return false
     }
 
     /**
-     * Merges one card's anchors (all sharing one video.php URL) into a
+     * Merges one card's anchors (all sharing one watch1.php URL) into a
      * single SearchResponse. The new template splits each card across a
      * photo anchor (img, duration text, aria-label), a title anchor
      * (clean text, no img) and a detail anchor ("للمشاهدة ←").
@@ -195,7 +239,8 @@ class BrestjProvider : MainAPI() {
     /** Builds the typed card for a title, shared by toCard and the
      * series-grouping step (which retitles a card to its series core). */
     private fun buildCard(title: String, href: String, poster: String?, year: Int?): SearchResponse {
-        val isSeries = title.contains("مسلسل") || title.contains("الحلقة") || title.contains("الموسم")
+        val isSeries = href.contains("series2.php") || title.contains("مسلسل") ||
+            title.contains("الحلقة") || title.contains("الموسم")
         return when {
             isAnimeTitle(title) ->
                 newAnimeSearchResponse(title, href, TvType.Anime) {
@@ -237,10 +282,18 @@ class BrestjProvider : MainAPI() {
         // widget above the real list — when the real list (#pm-grid)
         // exists, read ONLY inside it.
         val scope: Element = selectFirst("#pm-grid") ?: this
-        // Group every video.php anchor by its URL, then merge each group
+        // Group every watch1.php anchor by its URL, then merge each group
         // into one card (poster + title may live on different anchors).
         val byUrl = LinkedHashMap<String, MutableList<Element>>()
-        scope.select("a[href*=\"video.php?vid=\"]").forEach { a ->
+        scope.select("a[href*=\"watch1.php?vid=\"]").forEach { a ->
+            val href = fixUrl(a.attr("href"))
+            byUrl.getOrPut(href) { mutableListOf() } += a
+        }
+        // v13: series hub cards, scoped to the series grids only — the
+        // series2 anchors elsewhere (search sidebar, footer) are
+        // unrelated titles and must never become results.
+        select(".pcg-all-series-grid a[href*=\"series2.php?id=\"], " +
+            ".pcg-series-grid a[href*=\"series2.php?id=\"]").forEach { a ->
             val href = fixUrl(a.attr("href"))
             byUrl.getOrPut(href) { mutableListOf() } += a
         }
@@ -488,12 +541,22 @@ class BrestjProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val document = app.get(url, headers = browserHeaders).document
+        val document = fetchPage(url)?.document
+            ?: throw ErrorLoadingException("No page")
+        val isHub = url.contains("series2.php")
         val rawTitle = document.selectFirst("meta[property=\"og:title\"]")?.attr("content")
             ?: document.title()
-        val title = cleanTitle(rawTitle)
-        if (title.isBlank()) throw ErrorLoadingException("No title")
+        // Hub pages title themselves "مسلسل <name>" with no og tags.
+        val title = cleanTitle(rawTitle).removePrefix("مسلسل").trim()
+            .ifBlank { cleanTitle(rawTitle) }
+        if (title.isBlank() || title.contains("Just a moment")) {
+            throw ErrorLoadingException("No title")
+        }
         val poster = fixUrlNull(document.selectFirst("meta[property=\"og:image\"]")?.attr("content"))
+            ?: fixUrlNull(
+                document.select("img[src*=\"/uploads/thumbs/\"]")
+                    .firstOrNull()?.attr("src")
+            )
         val plot = document.selectFirst("meta[name=\"description\"]")?.attr("content")
             ?.trim()?.ifBlank { null }
 
@@ -524,7 +587,7 @@ class BrestjProvider : MainAPI() {
         // Walk the page in document order, tracking the season from the
         // most recent "الموسم N" heading for the numbered strips.
         var trackedSeason: Int? = null
-        document.select("h1, h2, h3, h4, a[href*=\"video.php?vid=\"]").forEach { el ->
+        document.select("h1, h2, h3, h4, a[href*=\"watch1.php?vid=\"]").forEach { el ->
             if (el.tagName().startsWith("h")) {
                 seasonOfOrNull(el.text().trim())?.let { trackedSeason = it }
                 return@forEach
@@ -548,9 +611,13 @@ class BrestjProvider : MainAPI() {
             }
             val epTitle = cleanTitle(a.attr("title").ifBlank { a.text() })
             if (!epTitle.contains("الحلقة")) return@forEach
-            if (core.isNotBlank() && !epTitle.contains(core, ignoreCase = true)) return@forEach
+            // Hub pages name episodes bare ("الحلقة 1") under season
+            // headings; watch pages name them with the series core.
+            if (!isHub && core.isNotBlank() &&
+                !epTitle.contains(core, ignoreCase = true)
+            ) return@forEach
             val epNum = Regex("""الحلقة\s+(\d{1,4})""").find(epTitle)?.groupValues?.get(1)?.toIntOrNull()
-            val season = seasonOfOrNull(epTitle) ?: hubSeason
+            val season = seasonOfOrNull(epTitle) ?: trackedSeason ?: hubSeason
             if (epNum != null && !seenSeasonEp.add(season to epNum)) return@forEach
             episodes += newEpisode(href) {
                 this.name = epNum?.let { "الحلقة $it" } ?: epTitle
@@ -745,10 +812,10 @@ class BrestjProvider : MainAPI() {
         val playUrl = "$mainUrl/play.php?vid=$vid"
         // v5: one retry — a single flaked play.php response used to mean
         // zero candidates and a dead end for the whole episode.
-        var res = runCatching { app.get(playUrl, headers = browserHeaders, referer = data) }.getOrNull()
+        var res = fetchPage(playUrl, referer = data)
         if (res == null || res.code != 200) {
             Thread.sleep(1200)
-            res = runCatching { app.get(playUrl, headers = browserHeaders, referer = data) }.getOrNull() ?: res
+            res = fetchPage(playUrl, referer = data) ?: res
         }
         diag += "play=${res?.code ?: "err"}"
 
@@ -833,14 +900,15 @@ class BrestjProvider : MainAPI() {
         return found
     }
 
-    /** Emits the collected stage markers as one playable debug source. */
+    /** Emits the collected stage markers as one DEBUG source on an
+     * unroutable address — never a playable test clip. */
     private suspend fun emitDebug(diag: List<String>, callback: (ExtractorLink) -> Unit) {
         runCatching {
             callback(
                 newExtractorLink(
                     name,
-                    "DEBUG Brestj v8 | " + diag.joinToString(" | "),
-                    "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                    "DEBUG Brestj v13 | " + diag.joinToString(" | "),
+                    "https://127.0.0.1/brestj-debug.m3u8",
                     ExtractorLinkType.M3U8
                 ) {
                     this.quality = Qualities.Unknown.value

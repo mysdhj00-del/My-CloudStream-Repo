@@ -67,6 +67,21 @@ import org.jsoup.nodes.Element
  * proves the installed version. Diagnostic cards open a text page
  * and point at 127.0.0.1 — never a playable link.
  *
+ * v15 (2026-12-22, Mohamed: every series shows ONLY TWO episodes):
+ * hub episode anchors are split per URL like listing cards — a "▶"
+ * play anchor first, then the titled "الحلقة N" anchor — and the
+ * load() walk deduped by href BEFORE checking usability, so the
+ * info-less "▶" anchor poisoned the seen set and the titled anchor
+ * was skipped as a duplicate. Only the two featured anchors (first
+ * episode, latest episode) survived. Proven by simulating the v14
+ * parser over live hubs (تل الرياح 93 eps -> 2, Vikings 89 -> 2,
+ * Dexter 106 -> 2, الخليفة 140 -> 2, المديونير 30 -> 2, The Final
+ * Problem 4 -> 2). All episodes are in the initial hub HTML (no
+ * pagination/load-more). v15 groups anchors by URL and keeps the
+ * most informative variant per URL (numbered over unnumbered).
+ * The v14 diagnostic row is removed (catalog shows; job done); the
+ * per-section thrown-fetch isolation is kept.
+ *
  * Built against the live structure verified on 2026-10-15, re-verified
  * 2026-11-12 after the move. Brestj runs the same PHP template family
  * as MyCima (watch1.php?vid={id} for movies AND episodes; an episode
@@ -118,13 +133,6 @@ class BrestjProvider : MainAPI() {
     // challenge response, never on home sections.
     private val cloudflareKiller by lazy { CloudflareKiller() }
 
-    // v14 diagnostic only: whether the detail/play killer fallback has
-    // been attempted in this provider session. Reading the killer's
-    // saved clearance would instantiate it (its init can clear
-    // cookies), so the diagnostic deliberately never touches it.
-    @Volatile
-    private var killerFallbackUsed = false
-
     private suspend fun fetchPage(
         url: String,
         referer: String? = null
@@ -135,115 +143,10 @@ class BrestjProvider : MainAPI() {
         val challenged = plain == null || plain.code == 403 || plain.code == 503 ||
             plain.document.title().contains("Just a moment")
         if (!challenged) return plain
-        killerFallbackUsed = true
         val solved = runCatching {
             app.get(url, headers = browserHeaders, referer = referer, interceptor = cloudflareKiller)
         }.getOrNull()
         return solved ?: plain
-    }
-
-    // ---------- v14 diagnostic row (report only, no fix) ----------
-
-    private val diagnosticRowName = "تشخيص Brestj v14"
-    private val diagnosticRowData = "$mainUrl/#brestj-diagnostic-v14"
-    private val diagnosticCardPrefix = "https://127.0.0.1/brestj-diagnostic-v14"
-
-    private data class SectionDiagnostic(
-        val sectionName: String,
-        val url: String,
-        val code: Int?,
-        val bytes: Int,
-        val cards: Int,
-        val fresh: Int,
-        val state: String,
-        val error: String? = null
-    )
-
-    // First-page result per section, keyed by request.data. Written by
-    // the section's own plain fetch; read by the diagnostic row.
-    private val sectionDiagnostics =
-        java.util.concurrent.ConcurrentHashMap<String, SectionDiagnostic>()
-
-    private fun isChallengeResponse(code: Int, title: String, text: String): Boolean {
-        if (title.contains("Just a moment", ignoreCase = true)) return true
-        if (title.contains("Attention Required", ignoreCase = true)) return true
-        val markers = listOf(
-            "cf-challenge",
-            "challenge-platform",
-            "cdn-cgi/challenge-platform",
-            "verify you are human",
-            "checking your browser"
-        )
-        return markers.any { text.contains(it, ignoreCase = true) } &&
-            (code == 403 || code == 503 || title.contains("moment", ignoreCase = true))
-    }
-
-    private fun formatBytes(bytes: Int): String =
-        if (bytes >= 1024) "${bytes / 1024}KB" else "${bytes}B"
-
-    private fun diagnosticUrl(line: String): String {
-        val encoded = runCatching {
-            java.net.URLEncoder.encode(line, "UTF-8")
-        }.getOrDefault("")
-        return "$diagnosticCardPrefix?line=$encoded"
-    }
-
-    private fun diagnosticCard(title: String, line: String): SearchResponse =
-        newMovieSearchResponse(title, diagnosticUrl(line), TvType.Movie) {
-            this.posterUrl = null
-        }
-
-    private fun SectionDiagnostic.fullLine(): String {
-        val base = "Brestj v14 diagnostic | section=$sectionName | " +
-            "code=${code ?: "ERR"} | bytes=$bytes | cards=$cards | " +
-            "fresh=$fresh | state=$state | url=$url"
-        return if (error.isNullOrBlank()) base else "$base | error=$error"
-    }
-
-    private fun diagnosticCards(): List<SearchResponse> {
-        val sections = mainPage.filter { it.data != diagnosticRowData }
-        // Sections may load in parallel and this row is last: wait for
-        // their first-page records instead of fetching anything again.
-        // The wait changes no section fetch (same plain requests, same
-        // timeouts); it only delays this row's snapshot.
-        val deadline = System.currentTimeMillis() + 30_000L
-        while (sectionDiagnostics.size < sections.size &&
-            System.currentTimeMillis() < deadline
-        ) {
-            Thread.sleep(250)
-        }
-        val killerState = if (killerFallbackUsed) "used" else "not-used"
-        val cards = ArrayList<SearchResponse>()
-        cards += diagnosticCard(
-            "v14 | records ${sectionDiagnostics.size}/${sections.size} | " +
-                "home=plain | killer=$killerState",
-            "Brestj v14 session | records=${sectionDiagnostics.size}/${sections.size} | " +
-                "home fetches=plain (no killer on home) | " +
-                "detail/play killer fallback=$killerState | " +
-                "saved clearance=not read (reading it would instantiate the killer)"
-        )
-        for (section in sections) {
-            val diag = sectionDiagnostics[section.data]
-            if (diag == null) {
-                cards += diagnosticCard(
-                    "pending | no fetch recorded | ${section.name}",
-                    "Brestj v14 diagnostic | section=${section.name} | " +
-                        "state=pending | url=${section.data} | " +
-                        "note=no first-page fetch recorded before the diagnostic row rendered"
-                )
-                continue
-            }
-            val title = if (diag.code == null) {
-                "ERR ${diag.error?.substringBefore(":") ?: "exception"} | " +
-                    "${formatBytes(diag.bytes)} | ${diag.cards} cards | " +
-                    "${diag.state} | ${diag.sectionName}"
-            } else {
-                "${diag.code} | ${formatBytes(diag.bytes)} | " +
-                    "${diag.cards} cards | ${diag.state} | ${diag.sectionName}"
-            }
-            cards += diagnosticCard(title, diag.fullLine())
-        }
-        return cards
     }
 
     // Sections mirror the site's own category menu. Series sections use
@@ -273,9 +176,6 @@ class BrestjProvider : MainAPI() {
         "$mainUrl/cat03.php?cat=rm42-2022&type=series" to "مسلسلات رمضان 2022",
         "$mainUrl/cat03.php?cat=rmdan31-2021&type=series" to "مسلسلات رمضان 2021",
         "$mainUrl/cat03.php?cat=wait" to "حلقات التجهيز",
-        // v14 diagnostic row (last): reports the first-page fetch each
-        // section above already made; it performs no fetch of its own.
-        diagnosticRowData to diagnosticRowName,
     )
 
     // Per-section set of card URLs already emitted, so sideways scrolling
@@ -479,55 +379,15 @@ class BrestjProvider : MainAPI() {
     // ---------- API ----------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // v14 diagnostic row: report only. It fetches nothing itself;
-        // it snapshots the records the real sections already made.
-        if (request.data == diagnosticRowData) {
-            return newHomePageResponse(request.name, diagnosticCards(), hasNext = false)
-        }
         val url = if (page <= 1) request.data
         else request.data + (if (request.data.contains("?")) "&page=$page" else "?page=$page")
-        // Same plain fetch as v13 (no killer on home). v14 only records
-        // what this fetch returned; a thrown fetch is recorded and the
-        // section returns empty instead of taking the home down with it.
-        val response = try {
-            app.get(url, headers = browserHeaders)
-        } catch (e: Exception) {
-            if (e.javaClass.name.endsWith("CancellationException")) throw e
-            if (page <= 1) {
-                sectionDiagnostics[request.data] = SectionDiagnostic(
-                    sectionName = request.name,
-                    url = url,
-                    code = null,
-                    bytes = 0,
-                    cards = 0,
-                    fresh = 0,
-                    state = "exception",
-                    error = e.javaClass.simpleName +
-                        (e.message?.let { ": " + it.replace(Regex("""\s+"""), " ").take(160) } ?: "")
-                )
-            }
-            return newHomePageResponse(request.name, emptyList(), hasNext = false)
-        }
-        val responseText = response.text
-        val responseBytes = responseText.toByteArray(Charsets.UTF_8).size
-        val document = response.document
+        // Plain fetch (no killer on home, so a solve can never hang
+        // it). A thrown fetch/parse returns an empty section instead
+        // of taking the whole home down with it (kept from v14).
         val items = try {
-            document.parseCards()
+            app.get(url, headers = browserHeaders).document.parseCards()
         } catch (e: Exception) {
             if (e.javaClass.name.endsWith("CancellationException")) throw e
-            if (page <= 1) {
-                sectionDiagnostics[request.data] = SectionDiagnostic(
-                    sectionName = request.name,
-                    url = url,
-                    code = response.code,
-                    bytes = responseBytes,
-                    cards = 0,
-                    fresh = 0,
-                    state = "parse-error",
-                    error = e.javaClass.simpleName +
-                        (e.message?.let { ": " + it.replace(Regex("""\s+"""), " ").take(160) } ?: "")
-                )
-            }
             return newHomePageResponse(request.name, emptyList(), hasNext = false)
         }
         val seen = seenBySection.getOrPut(request.data) { HashSet() }
@@ -545,24 +405,6 @@ class BrestjProvider : MainAPI() {
                 !seenSeries.add(item.name)
             ) return@filter false
             true
-        }
-        if (page <= 1) {
-            val challenged = isChallengeResponse(
-                response.code, document.title(), responseText
-            )
-            sectionDiagnostics[request.data] = SectionDiagnostic(
-                sectionName = request.name,
-                url = url,
-                code = response.code,
-                bytes = responseBytes,
-                cards = items.size,
-                fresh = fresh.size,
-                state = when {
-                    challenged -> "CF-challenge"
-                    response.code in 200..299 -> "content"
-                    else -> "http-error"
-                }
-            )
         }
         return newHomePageResponse(request.name, fresh, hasNext = fresh.isNotEmpty())
     }
@@ -735,17 +577,6 @@ class BrestjProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        // v14 diagnostic card: open the full diagnostic line as text.
-        // The card URL is on 127.0.0.1 and is never playable.
-        if (url.startsWith(diagnosticCardPrefix)) {
-            val line = runCatching {
-                java.net.URLDecoder.decode(url.substringAfter("line=", ""), "UTF-8")
-            }.getOrDefault(url)
-            return newMovieLoadResponse(diagnosticRowName, url, TvType.Movie, url) {
-                this.plot = line
-                this.posterUrl = null
-            }
-        }
         val document = fetchPage(url)?.document
             ?: throw ErrorLoadingException("No page")
         val isHub = url.contains("series2.php")
@@ -765,67 +596,88 @@ class BrestjProvider : MainAPI() {
         val plot = document.selectFirst("meta[name=\"description\"]")?.attr("content")
             ?.trim()?.ifBlank { null }
 
-        // A video page lists its series' episodes two ways (both verified on
-        // هند خانم: the ep46 page carries the complete ordered 1–58 list):
-        // a numbered strip of anchors whose whole text is "N حلقة", and
-        // titled anchors carrying "الحلقة N" plus the series' core name
-        // (recommendations on the same page name other series, so the shared
-        // name is the filter there). Multi-season pages group their strips
-        // under "الموسم N" headings (verified on Game of Thrones, S1–S8),
-        // so the strip season is tracked from the most recent heading.
-        // Episode anchors name no season — the season lives in the page's
-        // own title — so episodes inherit the page's season unless an
-        // anchor overrides it. The core name must strip the page's own
-        // episode tail first, or no sibling matches it.
+        // Episode anchors are SPLIT per URL like listing cards. On hub
+        // pages each episode URL appears as a "▶" play anchor first,
+        // then the titled anchor ("الحلقة N" in title/text), plus
+        // featured first/latest anchors; on watch pages as a numbered
+        // strip anchor ("N حلقة", grouped under "الموسم N" headings)
+        // and a titled anchor carrying the series' core name
+        // (recommendations name other series, so the shared name is
+        // the filter there). Group anchors by URL and keep the most
+        // informative variant per URL. (v15: the old walk deduped by
+        // href BEFORE checking usability, so the info-less "▶" anchor
+        // poisoned the seen set and the titled anchor was skipped —
+        // every series showed exactly 2 episodes.) The core name must
+        // strip the page's own episode tail first, or no sibling
+        // matches it.
         val hubSeason = seasonOf(title)
         val core = title
             .removePrefix("مسلسل").trim()
             .replace(Regex("""\s+الحلقة\s+.*$"""), "").trim()
             .replace(Regex("""الموسم\s+.*$"""), "").trim()
             .removePrefix("انمي").trim()
-        val episodes = mutableListOf<Episode>()
-        val seenEp = HashSet<String>()
-        // (season, episode) pairs already collected — the numbered strip
-        // and the titled anchors can name the same episode under
-        // different URLs.
-        val seenSeasonEp = HashSet<Pair<Int, Int>>()
-        // Walk the page in document order, tracking the season from the
-        // most recent "الموسم N" heading for the numbered strips.
+
+        // One anchor's worth of episode info. numbered=true for the
+        // "N حلقة" strip shape (trusted as a sibling, no core filter).
+        class EpVariant(
+            val numbered: Boolean,
+            val epNum: Int?,
+            val seasonHint: Int?,
+            val epTitle: String
+        )
+        class EpGroup(val trackedSeason: Int?) {
+            val variants = mutableListOf<EpVariant>()
+        }
+
+        val groups = LinkedHashMap<String, EpGroup>()
+        // Walk the page in document order, tracking the season from
+        // the most recent "الموسم N" heading.
         var trackedSeason: Int? = null
         document.select("h1, h2, h3, h4, a[href*=\"watch1.php?vid=\"]").forEach { el ->
             if (el.tagName().startsWith("h")) {
                 seasonOfOrNull(el.text().trim())?.let { trackedSeason = it }
                 return@forEach
             }
-            val a = el
-            val href = fixUrl(a.attr("href"))
-            if (!seenEp.add(href)) return@forEach
-            val anchorText = a.text().trim().replace(Regex("""\s+"""), " ")
+            val href = fixUrl(el.attr("href"))
+            val group = groups.getOrPut(href) { EpGroup(trackedSeason) }
+            val anchorText = el.text().trim().replace(Regex("""\s+"""), " ")
             // Numbered episode strip: the anchor's whole text is "N حلقة".
             val numbered = Regex("""^(\d{1,4})\s*حلقة$""").find(anchorText)
             if (numbered != null) {
                 val n = numbered.groupValues[1].toIntOrNull() ?: return@forEach
-                val season = trackedSeason ?: hubSeason
-                if (!seenSeasonEp.add(season to n)) return@forEach
-                episodes += newEpisode(href) {
-                    this.name = "الحلقة $n"
-                    this.season = season
-                    this.episode = n
-                }
+                group.variants += EpVariant(true, n, null, anchorText)
                 return@forEach
             }
-            val epTitle = cleanTitle(a.attr("title").ifBlank { a.text() })
+            val epTitle = cleanTitle(el.attr("title").ifBlank { el.text() })
+            // Info-less play anchor ("▶"): contributes nothing and must
+            // not block the titled anchor sharing this URL.
             if (!epTitle.contains("الحلقة")) return@forEach
+            val epNum = Regex("""الحلقة\s+(\d{1,4})""").find(epTitle)?.groupValues?.get(1)?.toIntOrNull()
+            group.variants += EpVariant(false, epNum, seasonOfOrNull(epTitle), epTitle)
+        }
+
+        val episodes = mutableListOf<Episode>()
+        // (season, episode) pairs already collected — duplicate uploads
+        // of one episode can exist under different URLs.
+        val seenSeasonEp = HashSet<Pair<Int, Int>>()
+        for ((href, group) in groups) {
+            if (group.variants.isEmpty()) continue
+            // Prefer a numbered variant; among numbered, one that
+            // names its season. Unnumbered ("الحلقة الأولى") only when
+            // the URL has nothing numbered.
+            val best = group.variants.filter { it.epNum != null }
+                .maxByOrNull { if (it.seasonHint != null) 1 else 0 }
+                ?: group.variants.first()
             // Hub pages name episodes bare ("الحلقة 1") under season
             // headings; watch pages name them with the series core.
-            if (!isHub && core.isNotBlank() &&
-                !epTitle.contains(core, ignoreCase = true)
-            ) return@forEach
-            val epNum = Regex("""الحلقة\s+(\d{1,4})""").find(epTitle)?.groupValues?.get(1)?.toIntOrNull()
-            val season = seasonOfOrNull(epTitle) ?: trackedSeason ?: hubSeason
-            if (epNum != null && !seenSeasonEp.add(season to epNum)) return@forEach
+            if (!isHub && !best.numbered && core.isNotBlank() &&
+                !best.epTitle.contains(core, ignoreCase = true)
+            ) continue
+            val season = best.seasonHint ?: group.trackedSeason ?: hubSeason
+            val epNum = best.epNum
+            if (epNum != null && !seenSeasonEp.add(season to epNum)) continue
             episodes += newEpisode(href) {
-                this.name = epNum?.let { "الحلقة $it" } ?: epTitle
+                this.name = epNum?.let { "الحلقة $it" } ?: best.epTitle
                 this.season = season
                 this.episode = epNum
             }
@@ -1004,8 +856,8 @@ class BrestjProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // Field diagnostics: stage markers are surfaced as one playable DEBUG
-        // source when nothing playable is found.
+        // Field diagnostics: stage markers are surfaced as one DEBUG
+        // source on an unroutable address when nothing playable is found.
         val diag = mutableListOf<String>()
         val vid = Regex("""vid=([a-z0-9]+)""").find(data)?.groupValues?.get(1)
         if (vid == null) {
@@ -1112,7 +964,7 @@ class BrestjProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     name,
-                    "DEBUG Brestj v13 | " + diag.joinToString(" | "),
+                    "DEBUG Brestj v15 | " + diag.joinToString(" | "),
                     "https://127.0.0.1/brestj-debug.m3u8",
                     ExtractorLinkType.M3U8
                 ) {

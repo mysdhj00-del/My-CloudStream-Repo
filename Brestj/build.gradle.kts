@@ -1,6 +1,8 @@
 // Brestj CloudStream plugin module.
-// v14: diagnostic-only (visible home diagnostic row; no behavior fix).
-version = 14
+// v15: complete episode lists (group split anchors by URL; the v13/v14
+// href dedup poisoned by info-less play anchors showed exactly 2
+// episodes per series); v14 diagnostic row removed.
+version = 15
 
 android {
     namespace = "com.brestj"

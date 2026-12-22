@@ -1,5 +1,6 @@
 // Brestj CloudStream plugin module.
-version = 13
+// v14: diagnostic-only (visible home diagnostic row; no behavior fix).
+version = 14
 
 android {
     namespace = "com.brestj"

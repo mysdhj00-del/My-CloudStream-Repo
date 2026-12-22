@@ -98,6 +98,25 @@ import org.jsoup.nodes.Element
  * VIP 4 -> 70 across seasons, هدائي 20 -> 20, الخليفة hub 140
  * stays complete (search adds its subtitled variants).
  *
+ * v17 (2026-12-22, Mohamed sent the Top Chef 5 hub
+ * series2.php?id=d313634ab, still incomplete): that hub aggregates
+ * S5/S6/S8/S9 sections on one page (53 vids; the "الموسم 1" section
+ * is S5's 14 episodes under the template's generic first-section
+ * heading — titles name الموسم 5, and no Top Chef season 1 exists
+ * on the site), so page collection emits all 53. The نقص was the
+ * merge: core "Top Chef 5" kept its trailing season number, so
+ * normCore "topchef5" rejected every sibling season's titles
+ * (search page 1 is mostly S4) and the zero-new stop ended the
+ * merge on page 1 — S4 (14) and VIP (4) never merged, 53 of 71.
+ * v17 strips a trailing bare season number from searchCore (like
+ * the variant words) and drops the zero-new stop (bounded pages,
+ * stop on 404 only): search ordering interleaves already-collected
+ * seasons before missing ones (VIP sits on search page 5 behind
+ * two zero-new pages), so a zero-new page does not end the merge.
+ * Simulated live: this hub 53 -> 71 (S4 14 + S5 14 + S6 14 + S8 12
+ * + S9 13 + VIP 4); اشرف تك 7, VIP hub 71, هدائي 20, الخليفة
+ * page 140 unchanged.
+ *
  * Built against the live structure verified on 2026-10-15, re-verified
  * 2026-11-12 after the move. Brestj runs the same PHP template family
  * as MyCima (watch1.php?vid={id} for movies AND episodes; an episode
@@ -717,11 +736,22 @@ class BrestjProvider : MainAPI() {
         }
 
         // Merge sibling records (other seasons / variants) via site
-        // search. Bounded pages; stop on 404 or a page with no new
-        // matches. A failed search never fails the load.
-        val searchCore = core
+        // search. Bounded pages, stop on 404 only: search ordering
+        // interleaves already-collected seasons before missing ones
+        // (Top Chef VIP sits on search page 5 behind two zero-new
+        // pages), so a page with no new matches does not end the
+        // merge. A failed search never fails the load.
+        var searchCore = core
             .replace(Regex("""\s+(مترجمة|مترجم|مدبلجة|مدبلج|VIP)\s*$"""), "")
             .trim()
+        // v17: a trailing bare season number in the core ("Top
+        // Chef 5") poisons the merge filter — normCore "topchef5"
+        // rejects every sibling season's titles. Strip it like the
+        // variant words above.
+        val unnumberedCore = searchCore
+            .replace(Regex("""\s+\d{1,2}\s*$"""), "")
+            .trim()
+        if (unnumberedCore.length >= 3) searchCore = unnumberedCore
         if (collected.isNotEmpty() && searchCore.length >= 3) {
             fun norm(s: String): String =
                 s.lowercase(java.util.Locale.ROOT)
@@ -736,7 +766,6 @@ class BrestjProvider : MainAPI() {
                         val res = app.get(searchUrl, headers = browserHeaders)
                         if (res.code != 200) null else res.document
                     }.getOrNull() ?: break
-                    var newMatches = 0
                     searchDoc.select("a[href*=\"watch1.php?vid=\"]").forEach { a ->
                         val href = fixUrl(a.attr("href"))
                         if (href in seenHrefs) return@forEach
@@ -748,14 +777,11 @@ class BrestjProvider : MainAPI() {
                         val epNum = Regex("""الحلقة\s+(\d{1,4})""")
                             .find(epTitle)?.groupValues?.get(1)?.toIntOrNull()
                             ?: return@forEach
-                        val before = collected.size
                         addCollected(
                             seasonOfOrNull(epTitle) ?: 1, epNum,
                             variantOf(epTitle), epTitle, href
                         )
-                        if (collected.size > before) newMatches++
                     }
-                    if (newMatches == 0) break
                 }
             }
         }
@@ -1060,7 +1086,7 @@ class BrestjProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     name,
-                    "DEBUG Brestj v16 | " + diag.joinToString(" | "),
+                    "DEBUG Brestj v17 | " + diag.joinToString(" | "),
                     "https://127.0.0.1/brestj-debug.m3u8",
                     ExtractorLinkType.M3U8
                 ) {

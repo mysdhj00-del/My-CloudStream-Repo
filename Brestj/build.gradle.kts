@@ -1,11 +1,15 @@
 // Brestj CloudStream plugin module.
+// v17: merge searchCore strips a trailing bare season number
+// ("Top Chef 5" -> "Top Chef") and the merge no longer stops on a
+// zero-new search page — sibling seasons (S4, VIP) merge in from
+// the Top Chef 5 hub too (53 -> 71).
 // v16: merge sibling series records (per-season / per-variant hubs)
 // via site search in load(), variant-aware episode dedup — one card
 // no longer shows only one record's episodes (اشرف تك, توب شيف).
 // v15: complete episode lists (group split anchors by URL; the v13/v14
 // href dedup poisoned by info-less play anchors showed exactly 2
 // episodes per series); v14 diagnostic row removed.
-version = 16
+version = 17
 
 android {
     namespace = "com.brestj"

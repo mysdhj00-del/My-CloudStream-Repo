@@ -82,6 +82,22 @@ import org.jsoup.nodes.Element
  * The v14 diagnostic row is removed (catalog shows; job done); the
  * per-section thrown-fetch isolation is kept.
  *
+ * v16 (2026-12-22, Mohamed: episodes still incomplete for اشرف تك,
+ * توب شيف, هدازي and others): the site splits one show across
+ * separate series records — per season (توب شيف S4/S5/S6/S8/S9 +
+ * VIP are separate hubs) and per variant (اشرف تك مترجم 3 eps vs
+ * مدبلج 4 eps are separate hubs) — so one card opens one record
+ * only and the rest looks missing. Every traced hub itself emits
+ * complete (اشرف تك 3/4, توب شيف VIP 4 / S4 14, هدائي 20, tv4
+ * programs 30/30/16/12). v16 merges the other records in load():
+ * site search for the core name (bounded pages, stop on 404/no new
+ * matches), keeping only titles that contain the core and an
+ * episode number, deduped by (season, episode, variant) so dubbed
+ * and subtitled uploads of one episode both survive, named with
+ * their variant. Simulated on live pages: اشرف تك 3 -> 7, توب شيف
+ * VIP 4 -> 70 across seasons, هدائي 20 -> 20, الخليفة hub 140
+ * stays complete (search adds its subtitled variants).
+ *
  * Built against the live structure verified on 2026-10-15, re-verified
  * 2026-11-12 after the move. Brestj runs the same PHP template family
  * as MyCima (watch1.php?vid={id} for movies AND episodes; an episode
@@ -656,10 +672,33 @@ class BrestjProvider : MainAPI() {
             group.variants += EpVariant(false, epNum, seasonOfOrNull(epTitle), epTitle)
         }
 
-        val episodes = mutableListOf<Episode>()
-        // (season, episode) pairs already collected — duplicate uploads
-        // of one episode can exist under different URLs.
-        val seenSeasonEp = HashSet<Pair<Int, Int>>()
+        // v16: the site splits one show across separate series
+        // records (per season, per dubbed/subtitled variant), so the
+        // page alone can look incomplete. Collect this page's
+        // episodes variant-aware, then merge the sibling records
+        // found by site search for the core name.
+        fun variantOf(epTitle: String): String = when {
+            epTitle.contains("مدبلج") -> "مدبلج"
+            epTitle.contains("مترجم") -> "مترجم"
+            epTitle.contains("الجزء الثاني") -> "الجزء الثاني"
+            epTitle.contains("VIP") -> "VIP"
+            else -> ""
+        }
+        class CollectedEp(
+            val season: Int, val epNum: Int?, val variant: String,
+            val epTitle: String, val href: String
+        )
+        val collected = mutableListOf<CollectedEp>()
+        // (season, episode, variant) triples already collected —
+        // duplicate uploads of one episode can exist under different
+        // URLs, but a dubbed and a subtitled upload are distinct.
+        val seenSeasonEp = HashSet<Triple<Int, Int, String>>()
+        val seenHrefs = HashSet<String>()
+        fun addCollected(season: Int, epNum: Int?, variant: String, epTitle: String, href: String) {
+            if (!seenHrefs.add(href)) return
+            if (epNum != null && !seenSeasonEp.add(Triple(season, epNum, variant))) return
+            collected += CollectedEp(season, epNum, variant, epTitle, href)
+        }
         for ((href, group) in groups) {
             if (group.variants.isEmpty()) continue
             // Prefer a numbered variant; among numbered, one that
@@ -674,14 +713,71 @@ class BrestjProvider : MainAPI() {
                 !best.epTitle.contains(core, ignoreCase = true)
             ) continue
             val season = best.seasonHint ?: group.trackedSeason ?: hubSeason
-            val epNum = best.epNum
-            if (epNum != null && !seenSeasonEp.add(season to epNum)) continue
-            episodes += newEpisode(href) {
-                this.name = epNum?.let { "الحلقة $it" } ?: best.epTitle
-                this.season = season
-                this.episode = epNum
+            addCollected(season, best.epNum, variantOf(best.epTitle), best.epTitle, href)
+        }
+
+        // Merge sibling records (other seasons / variants) via site
+        // search. Bounded pages; stop on 404 or a page with no new
+        // matches. A failed search never fails the load.
+        val searchCore = core
+            .replace(Regex("""\s+(مترجمة|مترجم|مدبلجة|مدبلج|VIP)\s*$"""), "")
+            .trim()
+        if (collected.isNotEmpty() && searchCore.length >= 3) {
+            fun norm(s: String): String =
+                s.lowercase(java.util.Locale.ROOT)
+                    .replace(Regex("""[^\p{L}\p{N}]+"""), "")
+            val normCore = norm(searchCore)
+            if (normCore.length >= 3) {
+                for (page in 1..8) {
+                    val searchUrl = mainUrl + "/search.php?keywords=" +
+                        java.net.URLEncoder.encode(searchCore, "UTF-8") +
+                        if (page > 1) "&page=$page" else ""
+                    val searchDoc = runCatching {
+                        val res = app.get(searchUrl, headers = browserHeaders)
+                        if (res.code != 200) null else res.document
+                    }.getOrNull() ?: break
+                    var newMatches = 0
+                    searchDoc.select("a[href*=\"watch1.php?vid=\"]").forEach { a ->
+                        val href = fixUrl(a.attr("href"))
+                        if (href in seenHrefs) return@forEach
+                        val epTitle = cleanTitle(
+                            a.attr("title").ifBlank { a.text() }
+                        )
+                        if (!epTitle.contains("الحلقة")) return@forEach
+                        if (!norm(epTitle).contains(normCore)) return@forEach
+                        val epNum = Regex("""الحلقة\s+(\d{1,4})""")
+                            .find(epTitle)?.groupValues?.get(1)?.toIntOrNull()
+                            ?: return@forEach
+                        val before = collected.size
+                        addCollected(
+                            seasonOfOrNull(epTitle) ?: 1, epNum,
+                            variantOf(epTitle), epTitle, href
+                        )
+                        if (collected.size > before) newMatches++
+                    }
+                    if (newMatches == 0) break
+                }
             }
         }
+
+        // Name variant duplicates distinctly ("الحلقة 1 (مدبلج)").
+        val seasonEpCounts = HashMap<Pair<Int, Int?>, Int>()
+        for (c in collected) {
+            if (c.epNum == null) continue
+            val key = c.season to c.epNum
+            seasonEpCounts[key] = (seasonEpCounts[key] ?: 0) + 1
+        }
+        val episodes = collected.map { c ->
+            newEpisode(c.href) {
+                this.name = c.epNum?.let { n ->
+                    if ((seasonEpCounts[c.season to n] ?: 0) > 1 &&
+                        c.variant.isNotBlank()
+                    ) "الحلقة $n (${c.variant})" else "الحلقة $n"
+                } ?: c.epTitle
+                this.season = c.season
+                this.episode = c.epNum
+            }
+        }.toMutableList()
         episodes.sortWith(compareBy({ it.season ?: 1 }, { it.episode ?: 0 }))
 
         return if (episodes.size >= 2) {
@@ -964,7 +1060,7 @@ class BrestjProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     name,
-                    "DEBUG Brestj v15 | " + diag.joinToString(" | "),
+                    "DEBUG Brestj v16 | " + diag.joinToString(" | "),
                     "https://127.0.0.1/brestj-debug.m3u8",
                     ExtractorLinkType.M3U8
                 ) {

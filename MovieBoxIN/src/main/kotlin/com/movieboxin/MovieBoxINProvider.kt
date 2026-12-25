@@ -32,6 +32,42 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
+ * v18 (2026-12-25) — DEPRECATION ANNOUNCEMENT fix. Mohamed's
+ * screenshot: requesting Dragon Ball Super: Beerus [English]
+ * S1E1 played a 23 s MovieBox "SERVICE UPDATE / OLD VERSION
+ * SUPPORT ENDING" clip instead of the episode. Reproduced
+ * live from the sandbox: the H5 subject/play endpoint now
+ * returns ONLY that announcement stream (id=1, 23 s, 824720 B,
+ * macdn.aoneroom.com/other/2026/10/10/80da5272….mp4) for
+ * every title class tried (DBS dubs, Dune: Part One + Arabic
+ * sub, Prison Break S1E1), on every H5 host (movie-box.co,
+ * moviebox.sg, h5-api.aoneroom.com, mzfi.me, movieboxhd.net),
+ * for every client identity tried (mbox.in 3.0.03/4.0.02,
+ * oneroom 4.0.04.1112.03/50020134, 4.0.05.1217.02, version
+ * codes 50020042..59999999), with/without the X-Client-Build
+ * certificate stamp, with/without a token, streamSignType
+ * 0/1/2, x-play-mode 1/2. So the H5 play route is
+ * announcement-only now; no client-value tweak revives it.
+ * The announcement also leaked because mbIsPlayableUrl did
+ * not match macdn…/other/ and the H5 "success" blocked the
+ * mobile fallback. v18: (a) announcement URLs are filtered
+ * everywhere (macdn + /other/, /notice.mp4, known notice
+ * hashes) and an announcement-only H5 response counts as
+ * EMPTY (play=ann), so loadLinks falls through to mobile;
+ * (b) the mobile play route is now staged like the current
+ * working clients (CNC MovieBoxProviderIN v59 dex, hash-
+ * verified; MovieBox-Tui changelog 0.1.27-0.1.29):
+ * play-info/v2, then play-info, both with the oneroom
+ * identity (com.community.oneroom 4.0.04.1112.03/50020134,
+ * Pixel 8 Cronet/145 UA) + X-Client-Build stamp (header +
+ * client-info), then the old mbox.in play-info shape, then
+ * resource/v2, then subject-api/get resourceDetectors.
+ * Token mint, search, home, dubs and captions keep their
+ * proven shapes. DEBUG now reads "MovieBoxIN v18" and names
+ * the play result per path (h5=ann/ok, mob=v2/pi-new/
+ * pi-old/res/det/none). The mobile stages cannot be tested
+ * from the sandbox (gateway 403) — the phone is the judge.
+ *
  * MovieBoxIN v2 — faithful clean-room reimplementation of the
  * CNC MovieBoxProviderIN flow (CNC Verse, verified live 2026-11-16:
  * still v56, 92,272 B, fileHash sha256-376043d8…8236ab — no newer
@@ -652,6 +688,11 @@ class MovieBoxINProvider : MainAPI() {
     private val mbUaPlayChrome =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36"
+    // v18 — current app identity (oneroom package; CNC IN v59
+    // dex): play calls carry this UA + mbClientInfoOneroom().
+    private val mbUaOneroom =
+        "com.community.oneroom/50020134 (Linux; U; Android 14; en_IN; " +
+            "Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)"
 
     /** Arabic-name normalizer (diacritics/tatweel stripped) — only
      * used for caption lanName matching (see mbIsArabicCaption). */
@@ -1284,7 +1325,7 @@ class MovieBoxINProvider : MainAPI() {
         // the card reads as a contradiction (HTTP 200 = OK,
         // yet a failure card).
         val detail = if (code == "200") " بلا عناوين" else ""
-        val title = "⚠ v16 TOP100 غير متاحة — المصدر: $route، الحالة: $code$detail"
+        val title = "⚠ v18 TOP100 غير متاحة — المصدر: $route، الحالة: $code$detail"
         return newMovieSearchResponse(
             title, "mbdiag://top100/p$page/err-$code", TvType.Movie
         )
@@ -1309,7 +1350,7 @@ class MovieBoxINProvider : MainAPI() {
         mobStatus: String,
         tok: String
     ): SearchResponse {
-        val title = "⚠ v16 بحث فارغ — h5=$h5Status mob=$mobStatus tok=$tok"
+        val title = "⚠ v18 بحث فارغ — h5=$h5Status mob=$mobStatus tok=$tok"
         val slug = "h5-" + h5Status.replace(":", "-").replace("/", "-") +
             "-mob-" + mobStatus.replace(":", "-").replace("/", "-")
         return newMovieSearchResponse(
@@ -2518,6 +2559,24 @@ class MovieBoxINProvider : MainAPI() {
 
     /** X-Client-Token = "<ts>,<md5(reverse(ts))>"; x-tr-signature
      * = "<ts>|2|<base64(HmacMD5(key, canonical))>". */
+    /** v18 — X-Client-Build APK certificate stamp (the shape
+     * current clients send with signed play requests):
+     * stamp = <tsSec><tsMs:03>000<rand 0-999>, tag =
+     * stamp + "." + md5(certSha256Hex + "oneroom" + stamp).
+     * Sent as the x-client-build header AND as the
+     * "X-Client-Build" field inside X-Client-Info. */
+    private fun mbBuildTag(ts: Long): String {
+        val cert = "03d4b741632d136bc23e2de4c6adcdb7712f1980b6" +
+            "19c183221801730bbd0410"
+        val rand = (0..999).random()
+        val stamp = "${ts / 1000}" +
+            "%03d".format((ts % 1000).toInt()) + "000" + rand
+        val hash = md5Hex(
+            (cert + "oneroom" + stamp).toByteArray(Charsets.UTF_8)
+        )
+        return "$stamp.$hash"
+    }
+
     private fun mbSignedHeaders(
         method: String,
         url: String,
@@ -2525,7 +2584,8 @@ class MovieBoxINProvider : MainAPI() {
         clientInfo: String,
         body: String? = null,
         accept: String = "application/json",
-        contentType: String = "application/json"
+        contentType: String = "application/json",
+        buildTag: Boolean = false
     ): Map<String, String> {
         val ts = System.currentTimeMillis()
         val xct = "$ts,${md5Hex(ts.toString().reversed().toByteArray(Charsets.UTF_8))}"
@@ -2534,15 +2594,23 @@ class MovieBoxINProvider : MainAPI() {
         mac.init(SecretKeySpec(mbKey(mbKeyDefaultB64), "HmacMD5"))
         val sigBytes = mac.doFinal(canonical.toByteArray(Charsets.UTF_8))
         val sig = "$ts|2|" + Base64.encodeToString(sigBytes, Base64.NO_WRAP)
-        return mapOf(
-            "User-Agent" to ua,
-            "Accept" to accept,
-            "Content-Type" to contentType,
-            "X-Client-Token" to xct,
-            "x-tr-signature" to sig,
-            "X-Client-Info" to clientInfo,
-            "X-Client-Status" to "0"
-        )
+        val headers = LinkedHashMap<String, String>()
+        headers["User-Agent"] = ua
+        headers["Accept"] = accept
+        headers["Content-Type"] = contentType
+        headers["X-Client-Token"] = xct
+        headers["x-tr-signature"] = sig
+        if (buildTag) {
+            val tag = mbBuildTag(ts)
+            headers["x-client-build"] = tag
+            headers["X-Client-Info"] =
+                clientInfo.removeSuffix("}") +
+                    ",\"X-Client-Build\":\"$tag\"}"
+        } else {
+            headers["X-Client-Info"] = clientInfo
+        }
+        headers["X-Client-Status"] = "0"
+        return headers
     }
 
     private fun mbClientInfoToken(): String =
@@ -2556,6 +2624,20 @@ class MovieBoxINProvider : MainAPI() {
     private fun mbClientInfoPlay(): String =
         "{\"package_name\":\"com.community.mbox.in\",\"version_name\":\"4.0.02.0831.03\"," +
             "\"version_code\":50020126,\"os\":\"android\",\"os_version\":\"14\"," +
+            "\"install_ch\":\"official\",\"device_id\":\"" + mbDeviceId + "\"," +
+            "\"install_store\":\"official\",\"gaid\":\"1b2212c1-dadf-43c3-a0c8-bd6ce48ae22d\"," +
+            "\"brand\":\"Google\",\"model\":\"Pixel 8\",\"system_language\":\"en\"," +
+            "\"net\":\"NETWORK_WIFI\",\"region\":\"IN\",\"timezone\":\"Asia/Calcutta\"," +
+            "\"sp_code\":\"\",\"X-Play-Mode\":\"1\",\"X-Idle-Data\":\"1\"," +
+            "\"X-Family-Mode\":\"0\",\"X-Content-Mode\":\"0\"}"
+
+    /** v18 — current app identity for play calls: the package
+     * moved mbox.in -> oneroom (4.0.04.1112.03/50020134, the
+     * identity in the current CNC IN v59 dex). Same device
+     * fields as mbClientInfoPlay, new package/version. */
+    private fun mbClientInfoOneroom(): String =
+        "{\"package_name\":\"com.community.oneroom\",\"version_name\":\"4.0.04.1112.03\"," +
+            "\"version_code\":50020134,\"os\":\"android\",\"os_version\":\"14\"," +
             "\"install_ch\":\"official\",\"device_id\":\"" + mbDeviceId + "\"," +
             "\"install_store\":\"official\",\"gaid\":\"1b2212c1-dadf-43c3-a0c8-bd6ce48ae22d\"," +
             "\"brand\":\"Google\",\"model\":\"Pixel 8\",\"system_language\":\"en\"," +
@@ -2751,6 +2833,22 @@ class MovieBoxINProvider : MainAPI() {
     private fun mbIsPlayableUrl(url: String): Boolean {
         if (!url.startsWith("http")) return false
         val u = url.lowercase()
+        // v18 — the deprecation announcement itself:
+        // macdn.aoneroom.com/other/<date>/<hash>.mp4 (23 s,
+        // id=1) plus the older notice hashes. A real episode
+        // file never lives under macdn…/other/.
+        if (u.contains("macdn.aoneroom.com") && u.contains("/other/")) {
+            return false
+        }
+        if (u.contains("/notice.mp4")) return false
+        for (h in listOf(
+            "80da52722ee7de7a4303290af6783424",
+            "b164fbfb4347792950bdfbfb563d39d9",
+            "9a0461bc39da389663bf3dbb17091d3f",
+            "1c7de0bd3393702d9191801f15f88f8d"
+        )) {
+            if (u.contains(h)) return false
+        }
         return !u.contains("deprecation") && !u.contains("placeholder") &&
             !u.contains("anti_piracy") && !u.contains("antipiracy") &&
             !u.contains("/ad/")
@@ -3406,10 +3504,19 @@ class MovieBoxINProvider : MainAPI() {
                     arr.optJSONObject(i)?.let { streamObjs += it }
                 }
             }
-            if (streamObjs.isEmpty()) continue
+            // v18 — never seed captions from the announcement
+            // stream (id=1 carries no captions).
+            val realObjs = streamObjs.filter {
+                val u = mbStreamUrl(it)
+                u != null && mbIsPlayableUrl(u)
+            }
+            if (realObjs.isEmpty()) {
+                if (streamObjs.isNotEmpty()) playCode = "ann"
+                continue
+            }
             val caps = ArrayList<Pair<String, String>>()
             val ids = ArrayList<String>()
-            for (s in streamObjs) {
+            for (s in realObjs) {
                 val sid = s.optString("id")
                 if (sid.isBlank()) continue
                 val surl = mbStreamUrl(s) ?: continue
@@ -3783,7 +3890,10 @@ class MovieBoxINProvider : MainAPI() {
         val streams: List<JSONObject>,
         val base: String?,
         val code: String,
-        val resourceId: String?
+        val resourceId: String?,
+        // v18 — which stage produced the streams (DEBUG
+        // h5=/mob=): ok/ann/empty, v2/pi-new/pi-old/res/det.
+        val route: String = ""
     )
 
     /** One subject's H5 play (v5): movie-box.co first, then
@@ -3813,7 +3923,8 @@ class MovieBoxINProvider : MainAPI() {
                 "&streamSignType=1" +
                 "&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
             val headers = mbSignedHeaders(
-                "GET", playUrl, mbUaPlayChrome, mbClientInfoPlay()
+                "GET", playUrl, mbUaPlayChrome,
+                mbClientInfoOneroom(), buildTag = true
             ) + mapOf(
                 "Referer" to referer,
                 "Authorization" to "Bearer $token",
@@ -3838,12 +3949,25 @@ class MovieBoxINProvider : MainAPI() {
                     arr.optJSONObject(i)?.let { streamObjs += it }
                 }
             }
-            if (streamObjs.isEmpty()) continue
+            // v18 — announcement-only counts as EMPTY: the
+            // clip must never be emitted, and the empty
+            // result lets loadLinks fall through to mobile.
+            val real = streamObjs.filter {
+                val u = mbStreamUrl(it)
+                u != null && mbIsPlayableUrl(u)
+            }
+            if (real.isEmpty()) {
+                if (streamObjs.isNotEmpty()) playCode = "ann"
+                continue
+            }
             val rid = d.optString("resourceId").ifBlank { null }
-                ?: streamObjs[0].optString("resourceId").ifBlank { null }
-            return MbPlayResult(streamObjs, base, playCode, rid)
+                ?: real[0].optString("resourceId").ifBlank { null }
+            return MbPlayResult(real, base, playCode, rid, "ok")
         }
-        return MbPlayResult(emptyList(), null, playCode, null)
+        return MbPlayResult(
+            emptyList(), null, playCode, null,
+            if (playCode == "ann") "ann" else "empty"
+        )
     }
 
     /** Dubs from the mobile get (v14): the ONLY dubs source
@@ -3901,17 +4025,49 @@ class MovieBoxINProvider : MainAPI() {
         return out
     }
 
-    /** Mobile play-info (v13 — Rennvol's play route by
-     * subjectId, the ONLY play route for a mobile-only
-     * subject: the H5 dubs/play path needs a real
-     * detailPath, which the H5 index never has for such a
-     * subject — T106 proved detail?subjectId= returns 404
-     * "subject not found" for the Naruto Shippuden sid.
-     * Two-host pool + the same signed + Bearer-token shape
-     * as every other mobile call; first 2xx with streams
-     * wins. Streams carry the same fields as the H5 play
-     * response (url, id, resolution(s), signCookie,
-     * signHeaderKey, resourceId). */
+    /** v18 — normalize one resource/detector item into the
+     * stream-object shape loadLinks emits (url/id/resolution/
+     * signCookie/signHeaderKey/extCaptions). Returns null
+     * when the item has no playable URL (announcement incl.). */
+    private fun mbNormalizeResource(item: JSONObject): JSONObject? {
+        val url = item.optString("resourceLink").ifBlank {
+            item.optString("downloadUrl")
+        }.ifBlank { item.optString("url") }.trim()
+        if (url.isBlank() || !mbIsPlayableUrl(url)) return null
+        val o = JSONObject()
+        o.put("url", url)
+        o.put(
+            "id",
+            item.optString("resourceId").ifBlank { item.optString("id") }
+        )
+        val res = item.optString("resolution").ifBlank {
+            val r = item.optInt("resolution", 0)
+            if (r > 0) r.toString() else ""
+        }
+        if (res.isNotBlank()) o.put("resolution", res)
+        val ck = item.optString("signCookie")
+        if (ck.isNotBlank()) o.put("signCookie", ck)
+        val sk = item.optString("signHeaderKey")
+        if (sk.isNotBlank()) o.put("signHeaderKey", sk)
+        val caps = item.optJSONArray("extCaptions")
+            ?: item.optJSONArray("captions")
+        if (caps != null) o.put("extCaptions", caps)
+        return o
+    }
+
+    /** Mobile play (v13 route, v18 staged): the ONLY play
+     * route for a mobile-only subject, and since 2026-12-25
+     * the only route at all (H5 subject/play is announcement-
+     * only). Stages per host (apig, then api3), first stage
+     * with REAL streams wins; an announcement-only response
+     * counts as empty and the next stage runs:
+     *  1. play-info/v2 + oneroom identity + build stamp (v2)
+     *  2. play-info    + oneroom identity + build stamp (pi-new)
+     *  3. play-info    + old mbox.in identity          (pi-old)
+     *  4. resource/v2 (episode) / resource (movie)     (res)
+     *  5. subject-api/get resourceDetectors            (det)
+     * Shapes 1/4/5 follow the current working clients (CNC
+     * IN v59 dex endpoints; MovieBox-Tui 0.1.27-0.1.29). */
     private suspend fun mbFetchMobilePlay(
         sid: String,
         se: Int,
@@ -3919,42 +4075,234 @@ class MovieBoxINProvider : MainAPI() {
         token: String
     ): MbPlayResult {
         var playCode = "?"
+        val t0 = System.currentTimeMillis()
+        val seEp = if (se == 0 && ep == 0) "" else "&se=$se&ep=$ep"
+        // (path, ua, clientInfo, buildTag, route)
+        val stages = listOf(
+            arrayOf<Any>(
+                "/wefeed-mobile-bff/subject-api/play-info/v2" +
+                    "?subjectId=$sid$seEp",
+                mbUaOneroom, mbClientInfoOneroom(), true, "v2"
+            ),
+            arrayOf<Any>(
+                "/wefeed-mobile-bff/subject-api/play-info" +
+                    "?subjectId=$sid&se=$se&ep=$ep",
+                mbUaOneroom, mbClientInfoOneroom(), true, "pi-new"
+            ),
+            arrayOf<Any>(
+                "/wefeed-mobile-bff/subject-api/play-info" +
+                    "?subjectId=$sid&se=$se&ep=$ep",
+                mbUaToken, mbClientInfoToken(), false, "pi-old"
+            )
+        )
         for (base in listOf(mbMobileBase, mbApi3Base)) {
-            val playUrl = "$base/wefeed-mobile-bff/subject-api/play-info" +
-                "?subjectId=$sid&se=$se&ep=$ep"
-            val res = runCatching {
-                val headers = mbSignedHeaders(
-                    "GET", playUrl, mbUaToken, mbClientInfoToken()
-                ).toMutableMap()
-                headers["Authorization"] = "Bearer $token"
-                headers["X-MB-Token"] = token
-                val r = app.get(playUrl, headers = headers)
-                mbAbsorbToken(r.headers["x-user"] ?: r.headers["X-User"], r.code)
-                r
-            }.getOrNull() ?: continue
-            playCode = res.code.toString()
-            if (res.code !in 200..299 || res.text.isBlank()) {
-                if (res.code in listOf(403, 407, 429, 500, 502, 503, 504)) continue
-                break
+            for (stage in stages) {
+                if (System.currentTimeMillis() - t0 > 14000) break
+                val url = base + stage[0] as String
+                val res = runCatching {
+                    val headers = mbSignedHeaders(
+                        "GET", url, stage[1] as String,
+                        stage[2] as String,
+                        buildTag = stage[3] as Boolean
+                    ).toMutableMap()
+                    headers["Authorization"] = "Bearer $token"
+                    headers["X-MB-Token"] = token
+                    val r = app.get(url, headers = headers)
+                    mbAbsorbToken(
+                        r.headers["x-user"] ?: r.headers["X-User"],
+                        r.code
+                    )
+                    r
+                }.getOrNull() ?: continue
+                playCode = res.code.toString()
+                if (res.code !in 200..299 || res.text.isBlank()) continue
+                val d = runCatching {
+                    val root = JSONObject(res.text)
+                    root.optJSONObject("data") ?: root
+                }.getOrNull() ?: continue
+                val streamObjs = ArrayList<JSONObject>()
+                for (key in listOf("streams", "dash", "hls")) {
+                    var arr = d.optJSONArray(key)
+                    if (arr == null) {
+                        arr = d.optJSONObject("data")
+                            ?.optJSONArray(key)
+                    }
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.let {
+                                streamObjs += it
+                            }
+                        }
+                    }
+                }
+                val real = streamObjs.filter {
+                    val u = mbStreamUrl(it)
+                    u != null && mbIsPlayableUrl(u)
+                }
+                if (real.isEmpty()) {
+                    if (streamObjs.isNotEmpty()) playCode = "ann"
+                    continue
+                }
+                val rid = d.optString("resourceId").ifBlank { null }
+                    ?: real[0].optString("resourceId")
+                        .ifBlank { null }
+                return MbPlayResult(
+                    real, base, playCode, rid, stage[4] as String
+                )
             }
-            val d = runCatching {
-                val root = JSONObject(res.text)
-                root.optJSONObject("data") ?: root
-            }.getOrNull() ?: continue
-            val streamObjs = ArrayList<JSONObject>()
-            var arr = d.optJSONArray("streams")
-            if (arr == null) arr = d.optJSONObject("data")?.optJSONArray("streams")
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let { streamObjs += it }
+            // Stage 4 — resource list.
+            if (System.currentTimeMillis() - t0 <= 14000) {
+                val path = if (se == 0 && ep == 0) {
+                    "/wefeed-mobile-bff/subject-api/resource" +
+                        "?subjectId=$sid&page=1&perPage=20"
+                } else {
+                    "/wefeed-mobile-bff/subject-api/resource/v2" +
+                        "?subjectId=$sid&page=1&perPage=20&all=0" +
+                        "&startPosition=1&endPosition=1&pagerMode=2" +
+                        "&resolution=0&se=$se&epFrom=$ep&epTo=$ep" +
+                        "&isVip=true"
+                }
+                val url = base + path
+                val res = runCatching {
+                    val headers = mbSignedHeaders(
+                        "GET", url, mbUaOneroom,
+                        mbClientInfoOneroom(), buildTag = true
+                    ).toMutableMap()
+                    headers["Authorization"] = "Bearer $token"
+                    headers["X-MB-Token"] = token
+                    val r = app.get(url, headers = headers)
+                    mbAbsorbToken(
+                        r.headers["x-user"] ?: r.headers["X-User"],
+                        r.code
+                    )
+                    r
+                }.getOrNull()
+                if (res != null) {
+                    playCode = res.code.toString()
+                    if (res.code in 200..299 &&
+                        res.text.isNotBlank()
+                    ) {
+                        val d = runCatching {
+                            val root = JSONObject(res.text)
+                            root.optJSONObject("data") ?: root
+                        }.getOrNull()
+                        val items = ArrayList<JSONObject>()
+                        if (d != null) {
+                            for (key in listOf(
+                                "list", "items", "resources",
+                                "streams"
+                            )) {
+                                val arr = d.optJSONArray(key)
+                                    ?: continue
+                                for (i in 0 until arr.length()) {
+                                    arr.optJSONObject(i)?.let {
+                                        items += it
+                                    }
+                                }
+                                if (items.isNotEmpty()) break
+                            }
+                        }
+                        val real = items.mapNotNull { item ->
+                            val ise = item.optInt("se", -1)
+                            val iep = item.optInt("ep", -1)
+                            if (se > 0 && ise >= 0 && ise != se) {
+                                null
+                            } else if (ep > 0 && iep >= 0 &&
+                                iep != ep
+                            ) {
+                                null
+                            } else {
+                                mbNormalizeResource(item)
+                            }
+                        }
+                        if (real.isNotEmpty()) {
+                            val rid = real[0].optString("id")
+                                .ifBlank { null }
+                            return MbPlayResult(
+                                real, base, playCode, rid, "res"
+                            )
+                        }
+                    }
                 }
             }
-            if (streamObjs.isEmpty()) continue
-            val rid = d.optString("resourceId").ifBlank { null }
-                ?: streamObjs[0].optString("resourceId").ifBlank { null }
-            return MbPlayResult(streamObjs, base, playCode, rid)
+            // Stage 5 — detector links on subject-api/get.
+            if (System.currentTimeMillis() - t0 <= 14000) {
+                val url = "$base/wefeed-mobile-bff/subject-api/get" +
+                    "?subjectId=$sid"
+                val res = runCatching {
+                    val headers = mbSignedHeaders(
+                        "GET", url, mbUaOneroom,
+                        mbClientInfoOneroom(), buildTag = true
+                    ).toMutableMap()
+                    headers["Authorization"] = "Bearer $token"
+                    headers["X-MB-Token"] = token
+                    val r = app.get(url, headers = headers)
+                    mbAbsorbToken(
+                        r.headers["x-user"] ?: r.headers["X-User"],
+                        r.code
+                    )
+                    r
+                }.getOrNull()
+                if (res != null) {
+                    playCode = res.code.toString()
+                    if (res.code in 200..299 &&
+                        res.text.isNotBlank()
+                    ) {
+                        val d = runCatching {
+                            val root = JSONObject(res.text)
+                            root.optJSONObject("data") ?: root
+                        }.getOrNull()
+                        val dets = d?.optJSONArray(
+                            "resourceDetectors"
+                        )
+                        val real = ArrayList<JSONObject>()
+                        if (dets != null) {
+                            for (i in 0 until dets.length()) {
+                                val det = dets.optJSONObject(i)
+                                    ?: continue
+                                val list = det.optJSONArray(
+                                    "resolutionList"
+                                )
+                                if (list != null &&
+                                    list.length() > 0
+                                ) {
+                                    for (j in 0 until list.length()) {
+                                        val item = list
+                                            .optJSONObject(j)
+                                            ?: continue
+                                        val ise = item.optInt(
+                                            "se", -1
+                                        )
+                                        val iep = item.optInt(
+                                            "ep", -1
+                                        )
+                                        if (se > 0 && ise >= 0 &&
+                                            ise != se
+                                        ) continue
+                                        if (ep > 0 && iep >= 0 &&
+                                            iep != ep
+                                        ) continue
+                                        mbNormalizeResource(item)
+                                            ?.let { real += it }
+                                    }
+                                } else {
+                                    mbNormalizeResource(det)
+                                        ?.let { real += it }
+                                }
+                            }
+                        }
+                        if (real.isNotEmpty()) {
+                            val rid = real[0].optString("id")
+                                .ifBlank { null }
+                            return MbPlayResult(
+                                real, base, playCode, rid, "det"
+                            )
+                        }
+                    }
+                }
+            }
         }
-        return MbPlayResult(emptyList(), null, playCode, null)
+        return MbPlayResult(emptyList(), null, playCode, null, "none")
     }
 
     override suspend fun loadLinks(
@@ -3982,6 +4330,9 @@ class MovieBoxINProvider : MainAPI() {
         // v14 — mobile per-dub accounting (DEBUG mdubs=/plc=/u1=)
         var plcCount = 0
         var mobDubsCount = 0
+        // v18 — play result per path for the DEBUG line.
+        var h5Route = "-"
+        var mobRoute = "-"
         var u1Info: String? = null
         // v7 — emission accounting (DEBUG dup=/drop=): dup =
         // duplicate URLs removed, drop = fetched streams cut
@@ -4000,7 +4351,7 @@ class MovieBoxINProvider : MainAPI() {
             // "id-missing" the v12 screenshot showed.
             emitDebug(
                 listOf(
-                    "MovieBoxIN v16", "srv=0", "ext=0",
+                    "MovieBoxIN v18", "srv=0", "ext=0",
                     "t=${elapsed() / 1000}s", "tok=$tokVia",
                     "play=$playCode", "id-missing",
                     mbLastLoadDiag.ifBlank { "load=?" }
@@ -4039,7 +4390,16 @@ class MovieBoxINProvider : MainAPI() {
                 if (elapsed() > 20000) break
                 val play = mbFetchPlayStreams(sid, dp, se, ep, token)
                 playCode = play.code
-                if (play.base == null || play.streams.isEmpty()) continue
+                if (sid == subjectId) h5Route = play.route
+                if (play.base == null || play.streams.isEmpty()) {
+                    // v18 — H5 announcement-only on the main
+                    // subject: every dub will answer the same,
+                    // so stop burning the budget and go mobile.
+                    if (play.route == "ann" &&
+                        sid == subjectId
+                    ) break
+                    continue
+                }
                 if (resourceId == null) resourceId = play.resourceId
                 streamsFound += play.streams.size
                 // Caption candidates for this subject: first id
@@ -4140,6 +4500,7 @@ class MovieBoxINProvider : MainAPI() {
                     if (elapsed() > 20000) break
                     val mobPlay = mbFetchMobilePlay(sid, se, ep, token)
                     playCode = mobPlay.code
+                    if (sid == subjectId) mobRoute = mobPlay.route
                     if (mobPlay.base == null || mobPlay.streams.isEmpty()) continue
                     if (resourceId == null) resourceId = mobPlay.resourceId
                     streamsFound += mobPlay.streams.size
@@ -4256,7 +4617,7 @@ class MovieBoxINProvider : MainAPI() {
         // phone-visible surface of their own).
         run {
             val diag = ArrayList<String>()
-            diag += "MovieBoxIN v16"
+            diag += "MovieBoxIN v18"
             diag += "srv=$streamsFound"
             diag += "ext=$emitted"
             diag += "dubs=$dubCount"
@@ -4266,6 +4627,8 @@ class MovieBoxINProvider : MainAPI() {
             diag += "t=${elapsed() / 1000}s"
             diag += "tok=$tokVia"
             diag += "play=$playCode"
+            diag += "h5=$h5Route"
+            diag += "mob=$mobRoute"
             diag += "dup=$dupCount"
             diag += "drop=$capDropCount"
             diag += "nourl=$noUrlCount"

@@ -24,37 +24,54 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.json.JSONArray
-import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 
 /**
- * MovizLand (موفيز لاند, moviz.land) — big Arabic WordPress portal,
- * traced live 2026-10-23:
+ * MovizLand (موفيز لاند) — big Arabic WordPress portal.
  *
+ * v6 (2026-12-29): the site moved moviz.land -> movz.land. HTML pages
+ * still arrive through the 301, but wp-json on the OLD domain answers
+ * a Cloudflare «Just a moment...» 403, so load() grouping died and
+ * every series opened as a movie with zero episodes (Mohamed's
+ * report: «انمي أفاتار أسطورة كورا» with no episode list). mainUrl and
+ * the category URLs now point at movz.land, where wp-json answers 200.
+ * Series tags also widened: anime tags are «انمي X مدبلج» /
+ * «مشاهدة انمي X مدبلج», not «تحميل مسلسل X» — candidates are matched
+ * by normalized tag core (مشاهده/مشاهدة, انمى/انمي, ى/ة/أ variants
+ * folded) and the max-count tag wins; a wp-json search merge adds
+ * sibling seasons/records; dedup is (season, episode, dub/sub).
+ *
+ * Playback v6: v5 relied on loadExtractor for 12 of 14 server hosts
+ * and dug only 1vid/vidspeed.org; on-device ext=0/dig=0 and the
+ * playable Mux DEBUG clip auto-played. Live census: dig (fetch embed,
+ * entity-unescape, plain + packed-JS direct extraction) yields real
+ * m3u8/mp4 for 1vid, vidspeeds, vidoba, anafast, mp4plus, uqload,
+ * vidmoly, mixdrop and ok.ru. v6 digs EVERY server first (dig-proven
+ * hosts ranked first), loadExtractor only as fallback, with an
+ * emission target + deadline. DEBUG is unroutable (127.0.0.1),
+ * labelled v6, always emitted last.
+ *
+ * Traced live 2026-10-23, re-traced 2026-12-29:
  * - Content = WP posts, ONE per movie / per episode. Titles:
- *   «مشاهدة فيلم X» / «مشاهدة مسلسل X الحلقة N» (multi-season:
- *   «… الموسم الثاني الحلقة N»). wp-json is OPEN (posts/tags/
- *   categories) but posts have NO featured image — posters live in
- *   the theme's card data-image and in each post page's og:image.
+ *   «مشاهده فيلم X» / «مشاهده مسلسل X الحلقة N» (multi-season:
+ *   «… الموسم الثاني الحلقة N»). wp-json is OPEN on movz.land
+ *   (posts/tags/categories) but posts have NO featured image —
+ *   posters live in the theme's card data-image and og:image.
  * - Listings: hubs /movies/ and /series/ carry named sections of
  *   .movie-slide cards; category archives /category/{slug}/page/{n}/
- *   carry .archive-card x30; site search /?s= carries .search-card.
+ *   carry .archive-card; site search /?s= carries .search-card.
  *   All card types expose data-title / data-url / data-image.
- * - Series grouping: every episode post carries a tag named
- *   «تحميل مسلسل {name}» — posts?tags={id} is exactly that series'
- *   episode list (sort by parsed season/episode; WP date order is
- *   scrambled). Fallback: wp-json search filtered by parsed name.
  * - Playback: watch page {post}/watch/ lists .server-card buttons
- *   (data-src embeds). Census: regular titles 8–9 servers — voe.sx,
- *   vidmoly.org, bysesukior.com, hgcloud.to, uqload.vc, ok.ru,
- *   vk.ru / vkvideo.ru (extractors) + 1vid.xyz, vidspeed.org (dig
- *   class). New/exclusive titles carry ONE card: upbom.cam
- *   («سيرفر موفيز لاند») whose embed page lists DIRECT mp4s
- *   (360/720/1080) — dug on the phone like the other dig hosts.
+ *   (data-src embeds). Census 2026-12-29: hgcloud.to, ok.ru,
+ *   vidmoly.org, bysesukior.com, voe.sx, mp4plus.org, anafast.org,
+ *   vidoba.org, uqload.vc/.net, vk.ru/vkvideo.ru, vidspeeds.org,
+ *   mixdrop.top, playmogo.com, 1vid.xyz, mp4upload.com; exclusive
+ *   titles may carry ONE upbom.cam card («سيرفر موفيز لاند») whose
+ *   embed page lists DIRECT mp4s (360/720/1080).
  */
 class MovizLandProvider : MainAPI() {
-    override var mainUrl = "https://www.moviz.land"
+    override var mainUrl = "https://movz.land"
     override var name = "موفيز لاند"
     override var lang = "ar"
     override val hasMainPage = true
@@ -69,21 +86,21 @@ class MovizLandProvider : MainAPI() {
     override val mainPage = mainPageOf(
         "hub:movies" to "أفلام",
         "hub:series" to "مسلسلات",
-        "cat:https://www.moviz.land/category/%d8%a3%d9%81%d9%84%d8%a7%d9%85-%d8%a3%d8%ac%d9%86%d8%a8%d9%8a-%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d9%87/" to
+        "cat:https://movz.land/category/%d8%a3%d9%81%d9%84%d8%a7%d9%85-%d8%a3%d8%ac%d9%86%d8%a8%d9%8a-%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d9%87/" to
             "أفلام أجنبية مترجمة",
-        "cat:https://www.moviz.land/category/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%b9%d8%b1%d8%a8%d9%8a/" to
+        "cat:https://movz.land/category/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%b9%d8%b1%d8%a8%d9%8a/" to
             "أفلام عربي",
-        "cat:https://www.moviz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b9%d8%b1%d8%a8%d9%8a%d8%a9/" to
+        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b9%d8%b1%d8%a8%d9%8a%d8%a9/" to
             "مسلسلات عربية",
-        "cat:https://www.moviz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%aa%d8%b1%d9%83%d9%8a%d8%a9-%d9%85%d8%af%d8%a8%d9%84%d8%ac%d8%a9/" to
+        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%aa%d8%b1%d9%83%d9%8a%d8%a9-%d9%85%d8%af%d8%a8%d9%84%d8%ac%d8%a9/" to
             "مسلسلات تركية مدبلجة",
-        "cat:https://www.moviz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%aa%d8%b1%d9%83%d9%8a%d8%a9-%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d8%a9/" to
+        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%aa%d8%b1%d9%83%d9%8a%d8%a9-%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d8%a9/" to
             "مسلسلات تركية مترجمة",
-        "cat:https://www.moviz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9/" to
+        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9/" to
             "مسلسلات أجنبية",
-        "cat:https://www.moviz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d9%83%d8%b1%d8%aa%d9%88%d9%86/" to
+        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d9%83%d8%b1%d8%aa%d9%88%d9%86/" to
             "مسلسلات كرتون",
-        "cat:https://www.moviz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2026/" to
+        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2026/" to
             "مسلسلات رمضان 2026"
     )
 
@@ -102,15 +119,28 @@ class MovizLandProvider : MainAPI() {
     private fun cleanHtml(s: String): String =
         runCatching { Jsoup.parse(s).text() }.getOrDefault(s).trim()
 
-    /** «مشاهدة مسلسل X الموسم الثاني الحلقة 5 …» → (X, 2, 5).
-     *  Also accepts the short search-card form «X الحلقة 5 مدبلجة». */
+    /** Strip «مشاهدة»/«مشاهده» (both spellings occur on the site). */
+    private fun stripWatchPrefix(t: String): String {
+        var s = t.trim()
+        for (p in listOf("مشاهدة", "مشاهده")) {
+            if (s.startsWith(p)) {
+                s = s.removePrefix(p).trim()
+                break
+            }
+        }
+        return s
+    }
+
+    /** «مشاهده مسلسل X الموسم الثاني الحلقة 5 …» → (X, 2, 5).
+     *  Anime form «مشاهده انمى X الحلقة 5 مدبلجة» → («انمي X», 1, 5):
+     *  the انمي prefix stays in the display name, انمى folds to انمي. */
     private fun parseEpTitle(raw: String): EpInfo? {
-        var t = cleanHtml(raw).removePrefix("مشاهدة").trim()
+        var t = stripWatchPrefix(cleanHtml(raw))
         if (t.startsWith("مسلسل")) t = t.removePrefix("مسلسل").trim()
         val epM = Regex("""الحلقة\s+(\d+)""").find(t) ?: return null
         val ep = epM.groupValues[1].toIntOrNull() ?: return null
         var season = 1
-        val sM = Regex("""الموسم\s+(\d+|[^\s]+)""").find(t)
+        val sM = Regex("""الموسم\s+(\d+|الحادي عشر|الثاني عشر|[^\s]+)""").find(t)
         if (sM != null) {
             val sv = sM.groupValues[1]
             season = sv.toIntOrNull() ?: seasonWords[sv] ?: 1
@@ -118,7 +148,39 @@ class MovizLandProvider : MainAPI() {
         var series = t.substring(0, epM.range.first).trim()
         val sIdx = series.indexOf("الموسم")
         if (sIdx >= 0) series = series.substring(0, sIdx).trim()
+        series = series.replace("انمى", "انمي")
+            .replace(Regex("""\s+(مدبلجة|مدبلج|مترجمة|مترجم|كامل|HD)\s*$"""), "")
+            .trim()
         return if (series.isBlank()) null else EpInfo(series, season, ep)
+    }
+
+    /** Dub/sub variant of a post title: "dub", "sub" or "". */
+    private fun variantOf(title: String): String = when {
+        title.contains("مدبلج") -> "dub"
+        title.contains("مترجم") -> "sub"
+        else -> ""
+    }
+
+    /** Grouping key: folds spelling variants (ى/ي, ة/ه, أإآ/ا) and
+     *  drops watch/download/series/anime/variant filler words plus
+     *  any «الموسم X» tail, so «تحميل مسلسل Dig الموسم الاول مترجم»,
+     *  «انمي أفاتار أسطورة كورا مدبلج» and the parsed series name all
+     *  reduce to the same key. */
+    private fun normKey(s: String): String {
+        var t = cleanHtml(s).lowercase(java.util.Locale.ROOT)
+        t = t.replace('ى', 'ي').replace('ة', 'ه')
+            .replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا')
+            .replace("ـ", "")
+        t = t.replace(Regex("""الموسم\s+\S+(\s+عشر)?"""), " ")
+        t = t.replace(Regex("""[^\p{L}\p{N}]+"""), " ")
+        val drop = setOf(
+            "مشاهده", "تحميل", "مسلسل", "انمي", "فيلم",
+            "مدبلج", "مدبلجه", "مترجم", "مترجمه", "كامل", "hd",
+            "اون", "لاين", "يوتيوب", "الحلقه", "الجديده", "حلقه", "اليوم"
+        )
+        return t.split(" ")
+            .filter { it.isNotBlank() && it !in drop }
+            .joinToString(" ")
     }
 
     private fun cardDisplayName(rawTitle: String): Pair<String, Boolean> {
@@ -128,9 +190,9 @@ class MovizLandProvider : MainAPI() {
         if (isSeries) {
             val info = parseEpTitle(t)
             if (info != null) return info.series to true
-            return t.removePrefix("مشاهدة").trim() to true
+            return stripWatchPrefix(t) to true
         }
-        return t.removePrefix("مشاهدة").trim()
+        return stripWatchPrefix(t)
             .removePrefix("فيلم").trim() to false
     }
 
@@ -156,6 +218,12 @@ class MovizLandProvider : MainAPI() {
         return toCard(title, url, poster)
     }
 
+    /** One card per series (episode posts collapse to one card). */
+    private fun dedupCards(cards: List<SearchResponse>): List<SearchResponse> {
+        val seen = HashSet<String>()
+        return cards.filter { seen.add(it.name + "|" + it.type) }
+    }
+
     // ---------------------------------------------------------------
     // Home / listings
     // ---------------------------------------------------------------
@@ -175,8 +243,9 @@ class MovizLandProvider : MainAPI() {
                         ?.text()?.trim()
                         ?.removeSuffix("عرض الكل")?.trim().orEmpty()
                     if (heading.isBlank()) continue
-                    val cards = sec.select(".movie-slide")
-                        .mapNotNull { dataCard(it) }.take(24)
+                    val cards = dedupCards(
+                        sec.select(".movie-slide").mapNotNull { dataCard(it) }
+                    ).take(24)
                     if (cards.isNotEmpty()) {
                         lists += HomePageList(heading, cards, isHorizontalImages = true)
                     }
@@ -187,8 +256,9 @@ class MovizLandProvider : MainAPI() {
                 val base = data.removePrefix("cat:")
                 val url = if (page <= 1) base else base + "page/$page/"
                 val doc = app.get(url, headers = uaHeaders).document
-                val cards = doc.select(".archive-card")
-                    .mapNotNull { dataCard(it) }
+                val cards = dedupCards(
+                    doc.select(".archive-card").mapNotNull { dataCard(it) }
+                )
                 val hasNext = doc.select("a[href*=/page/${page + 1}/]").isNotEmpty()
                 newHomePageResponse(
                     listOf(HomePageList(request.name, cards, isHorizontalImages = true)),
@@ -236,12 +306,8 @@ class MovizLandProvider : MainAPI() {
                 }
             }
         }
-        return out
+        return dedupCards(out)
     }
-
-    // ---------------------------------------------------------------
-    // Load (movie / series page)
-    // ---------------------------------------------------------------
     private suspend fun wpJson(path: String): String? = runCatching {
         app.get("$mainUrl/wp-json/wp/v2/$path", headers = uaHeaders).text
     }.getOrNull()
@@ -406,6 +472,10 @@ class MovizLandProvider : MainAPI() {
         }
     }
 
+
+    // ---------------------------------------------------------------
+    // Load (movie / series page)
+    // ---------------------------------------------------------------
     override suspend fun load(url: String): LoadResponse {
         val slug = url.trimEnd('/').substringAfterLast('/')
         var poster: String? = null
@@ -434,117 +504,147 @@ class MovizLandProvider : MainAPI() {
                 ?.ifBlank { null }
         }
 
-        // Series? Find the «تحميل مسلسل …» tag among the post's tags.
-        var seriesTagId = 0
-        var seriesName: String? = null
-        val tagIds = mutableListOf<Int>()
-        post?.optJSONArray("tags")?.let { arr ->
-            for (i in 0 until arr.length()) tagIds += arr.optInt(i)
-        }
-        if (tagIds.isNotEmpty()) {
-            val tagsText = wpJson(
-                "tags?include=${tagIds.joinToString(",")}&per_page=100&_fields=id,name"
-            )
-            runCatching {
-                val arr = JSONArray(tagsText ?: "[]")
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val nm = cleanHtml(o.optString("name"))
-                    if (nm.startsWith("تحميل مسلسل")) {
-                        seriesTagId = o.optInt("id")
-                        seriesName = nm.removePrefix("تحميل مسلسل").trim()
-                        break
+        val info = parseEpTitle(rawTitle)
+        if (info != null) {
+            val key = normKey(info.series)
+            // Series tag: normalized tag core must match the series
+            // key («تحميل مسلسل X الموسم الاول مترجم», «انمي X مدبلج»,
+            // «مشاهدة انمي X مدبلج» all reduce to the series key).
+            // The max-count matching tag wins; exact core beats a
+            // containing core.
+            var bestTagId = 0
+            var bestCount = -1
+            var bestExact = false
+            val tagIds = mutableListOf<Int>()
+            post?.optJSONArray("tags")?.let { arr ->
+                for (i in 0 until arr.length()) tagIds += arr.optInt(i)
+            }
+            if (tagIds.isNotEmpty() && key.isNotBlank()) {
+                val tagsText = wpJson(
+                    "tags?include=${tagIds.joinToString(",")}" +
+                        "&per_page=100&_fields=id,name,count"
+                )
+                runCatching {
+                    val arr = JSONArray(tagsText ?: "[]")
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val core = normKey(o.optString("name"))
+                        if (core.isBlank()) continue
+                        val exact = core == key
+                        val contains = key.length >= 3 &&
+                            (core.contains(key) || key.contains(core))
+                        if (!exact && !contains) continue
+                        val count = o.optInt("count")
+                        val better = when {
+                            exact && !bestExact -> true
+                            exact == bestExact && count > bestCount -> true
+                            else -> false
+                        }
+                        if (better) {
+                            bestTagId = o.optInt("id")
+                            bestCount = count
+                            bestExact = exact
+                        }
                     }
                 }
             }
-        }
 
-        if (seriesTagId > 0 && !seriesName.isNullOrBlank()) {
-            val eps = mutableListOf<Episode>()
-            val seen = HashSet<String>()
-            for (p in 1..12) {
-                val text = wpJson(
-                    "posts?tags=$seriesTagId&per_page=100&page=$p&_fields=link,title"
-                ) ?: break
-                val arr = runCatching { JSONArray(text) }.getOrNull() ?: break
-                if (arr.length() == 0) break
+            // Collect episode posts: series tag first, then a
+            // wp-json search merge for sibling seasons/records the
+            // tag does not cover (per-season tags, variant records).
+            data class EpPost(
+                val link: String,
+                val season: Int,
+                val episode: Int,
+                val variant: String
+            )
+            val byLink = LinkedHashMap<String, EpPost>()
+            fun addPosts(text: String?) {
+                val arr = text?.let {
+                    runCatching { JSONArray(it) }.getOrNull()
+                } ?: return
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val link = o.optString("link")
                     val title = o.optJSONObject("title")
                         ?.optString("rendered").orEmpty()
-                    if (link.isBlank() || !seen.add(link)) continue
-                    val info = parseEpTitle(title)
-                    eps += newEpisode(link) {
-                        this.name = "الحلقة"
-                        this.season = info?.season ?: 1
-                        this.episode = info?.episode ?: (eps.size + 1)
-                    }
+                    if (link.isBlank() || byLink.containsKey(link)) continue
+                    val inf = parseEpTitle(title) ?: continue
+                    if (normKey(inf.series) != key) continue
+                    byLink[link] = EpPost(
+                        link, inf.season, inf.episode, variantOf(title)
+                    )
                 }
             }
-            val seasons = eps.map { it.season ?: 1 }.distinct()
-            val sorted = eps.sortedWith(
-                compareBy({ it.season ?: 1 }, { it.episode ?: Int.MAX_VALUE })
-            ).map { ep ->
-                newEpisode(ep.data) {
-                    this.name = if (seasons.size > 1) {
-                        "الموسم ${ep.season ?: 1} — الحلقة ${ep.episode ?: ""}"
-                    } else {
-                        "الحلقة ${ep.episode ?: ""}"
-                    }
-                    this.season = ep.season
-                    this.episode = ep.episode
+            if (bestTagId > 0) {
+                for (p in 1..12) {
+                    val text = wpJson(
+                        "posts?tags=$bestTagId&per_page=100&page=$p" +
+                            "&_fields=link,title"
+                    ) ?: break
+                    val arr = runCatching { JSONArray(text) }.getOrNull()
+                    if (arr == null || arr.length() == 0) break
+                    addPosts(text)
+                    if (arr.length() < 100) break
                 }
             }
-            return newTvSeriesLoadResponse(
-                seriesName!!, url, TvType.TvSeries, sorted
-            ) {
-                this.posterUrl = poster
-                this.backgroundPosterUrl = poster
-                this.plot = plot
-                this.trailers = trailerFor(seriesName!!, isSeries = true, acceptPv = false)
-            }
-        }
-
-        // Episode post without the series tag: group via wp-json
-        // search on the parsed series name.
-        val info = parseEpTitle(rawTitle)
-        if (info != null) {
-            val q = java.net.URLEncoder.encode(info.series, "UTF-8")
-            val found = mutableListOf<Episode>()
-            val seen = HashSet<String>()
+            val searchName = info.series
+                .removePrefix("انمي").trim()
+                .removePrefix("مسلسل").trim()
+                .ifBlank { info.series }
+            val q = java.net.URLEncoder.encode(searchName, "UTF-8")
             for (p in 1..3) {
                 val text = wpJson(
                     "posts?search=$q&per_page=100&page=$p&_fields=link,title"
                 ) ?: break
-                val arr = runCatching { JSONArray(text) }.getOrNull() ?: break
-                if (arr.length() == 0) break
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val link = o.optString("link")
-                    val title = o.optJSONObject("title")
-                        ?.optString("rendered").orEmpty()
-                    val inf = parseEpTitle(title) ?: continue
-                    if (inf.series != info.series) continue
-                    if (link.isBlank() || !seen.add(link)) continue
-                    found += newEpisode(link) {
-                        this.name = "الحلقة ${inf.episode}"
-                        this.season = inf.season
-                        this.episode = inf.episode
+                val arr = runCatching { JSONArray(text) }.getOrNull()
+                if (arr == null || arr.length() == 0) break
+                addPosts(text)
+                if (arr.length() < 100) break
+            }
+
+            if (byLink.isNotEmpty() && (bestTagId > 0 || byLink.size >= 2)) {
+                // Dedup duplicate uploads; dubbed + subtitled
+                // variants of one episode both survive.
+                val seenEp = HashSet<Triple<Int, Int, String>>()
+                val unique = byLink.values.filter {
+                    seenEp.add(Triple(it.season, it.episode, it.variant))
+                }
+                val sorted = unique.sortedWith(
+                    compareBy({ it.season }, { it.episode }, { it.variant })
+                )
+                val multiSeason = sorted.map { it.season }.distinct().size > 1
+                val variantCounts = sorted
+                    .groupingBy { it.season to it.episode }.eachCount()
+                val episodes = sorted.map { ep ->
+                    newEpisode(ep.link) {
+                        val base = if (multiSeason) {
+                            "الموسم ${ep.season} — الحلقة ${ep.episode}"
+                        } else {
+                            "الحلقة ${ep.episode}"
+                        }
+                        this.name = if (
+                            (variantCounts[ep.season to ep.episode] ?: 0) > 1
+                        ) {
+                            when (ep.variant) {
+                                "dub" -> "$base (مدبلجة)"
+                                "sub" -> "$base (مترجمة)"
+                                else -> base
+                            }
+                        } else base
+                        this.season = ep.season
+                        this.episode = ep.episode
                     }
                 }
-            }
-            if (found.size >= 2) {
-                val sorted = found.sortedWith(
-                    compareBy({ it.season ?: 1 }, { it.episode ?: Int.MAX_VALUE })
-                )
                 return newTvSeriesLoadResponse(
-                    info.series, url, TvType.TvSeries, sorted
+                    info.series, url, TvType.TvSeries, episodes
                 ) {
                     this.posterUrl = poster
                     this.backgroundPosterUrl = poster
                     this.plot = plot
-                    this.trailers = trailerFor(info.series, isSeries = true, acceptPv = false)
+                    this.trailers = trailerFor(
+                        info.series, isSeries = true, acceptPv = false
+                    )
                 }
             }
         }
@@ -561,7 +661,14 @@ class MovizLandProvider : MainAPI() {
     // ---------------------------------------------------------------
     // Playback
     // ---------------------------------------------------------------
-    private val digHosts = listOf("1vid.xyz", "vidspeed.org")
+    // Host classes where phone-side dig is proven live (2026-12-29
+    // census): ranked first. Every server is dug first; loadExtractor
+    // is the fallback for JS-shell / obfuscated hosts (voe, hgcloud,
+    // bysesukior, playmogo, vk).
+    private val digFirstHosts = listOf(
+        "1vid", "vidspeed", "vidoba", "anafast", "mp4plus",
+        "uqload", "vidmoly", "mixdrop", "ok.ru", "mp4upload"
+    )
 
     override suspend fun loadLinks(
         data: String,
@@ -575,60 +682,81 @@ class MovizLandProvider : MainAPI() {
             app.get(watchUrl, headers = uaHeaders).document
         }.getOrNull()
         if (doc == null) {
-            emitDebug(listOf("Moviz", "watch-fail"), callback)
+            emitDebug(
+                listOf("Moviz v6", "watch-fail"), callback
+            )
             return true
         }
         val embeds = LinkedHashMap<String, String>()
         for (card in doc.select(".server-card")) {
             val src = card.attr("data-src")
             if (src.startsWith("http") && !embeds.containsKey(src)) {
-                embeds[src] = card.attr("aria-label").ifBlank { hostOf(src) }
+                embeds[src] = card.attr("aria-label")
+                    .removePrefix("تشغيل").trim()
+                    .ifBlank { hostOf(src) }
             }
+        }
+        if (embeds.isEmpty()) {
+            // Markup insurance: iframes / data-embed-url shapes.
+            for (el in doc.select("iframe[src], [data-embed-url]")) {
+                val src = el.attr("src").ifBlank { el.attr("data-embed-url") }
+                if (src.startsWith("http") && !embeds.containsKey(src)) {
+                    embeds[src] = hostOf(src)
+                }
+            }
+        }
+        val ranked = embeds.entries.sortedBy { (src, _) ->
+            val host = hostOf(src)
+            val idx = digFirstHosts.indexOfFirst { host.contains(it) }
+            if (idx >= 0) idx else digFirstHosts.size
         }
         var emitted = 0
         var extCount = 0
         var digCount = 0
         var upCount = 0
+        var skipped = 0
         val counting: (ExtractorLink) -> Unit = { link ->
             emitted++
             callback(link)
         }
-        for ((src, label) in embeds) {
-            val host = hostOf(src)
-            when {
-                host.contains("upbom") -> {
-                    val directs = digUpbom(src, watchUrl)
-                    for (d in directs) {
-                        emitDirect(d.first, d.second, src, counting)
-                        upCount++
-                    }
-                }
-                digHosts.any { host.contains(it) } -> {
-                    val directs = digAllForDirects(src, watchUrl)
-                    for (d in directs) {
-                        emitDirect(label, d, src, counting)
-                        digCount++
-                    }
-                }
-                else -> {
-                    val before = emitted
-                    runCatching {
-                        loadExtractor(src, watchUrl, subtitleCallback, counting)
-                    }
-                    if (emitted > before) extCount++
-                }
+        for ((src, label) in ranked) {
+            val elapsed = System.currentTimeMillis() - t0
+            if (emitted >= 10 || elapsed > 35_000) {
+                skipped++
+                continue
             }
+            val host = hostOf(src)
+            if (host.contains("upbom")) {
+                val directs = digUpbom(src, watchUrl)
+                for (d in directs) {
+                    emitDirect(d.first, d.second, src, counting)
+                    upCount++
+                }
+                continue
+            }
+            val directs = digAllForDirects(src, watchUrl)
+            if (directs.isNotEmpty()) {
+                for (d in directs) {
+                    emitDirect(label, d, src, counting)
+                    digCount++
+                }
+                continue
+            }
+            val before = emitted
+            runCatching {
+                loadExtractor(src, watchUrl, subtitleCallback, counting)
+            }
+            extCount += emitted - before
         }
-        if (emitted == 0) {
-            val secs = (System.currentTimeMillis() - t0) / 1000
-            emitDebug(
-                listOf(
-                    "Moviz", "srv=${embeds.size}", "ext=$extCount",
-                    "dig=$digCount", "up=$upCount", "t=${secs}s"
-                ),
-                callback
-            )
-        }
+        val secs = (System.currentTimeMillis() - t0) / 1000
+        emitDebug(
+            listOf(
+                "Moviz v6", "srv=${embeds.size}", "ext=$extCount",
+                "dig=$digCount", "up=$upCount", "skip=$skipped",
+                "t=${secs}s"
+            ),
+            callback
+        )
         return true
     }
 
@@ -639,17 +767,18 @@ class MovizLandProvider : MainAPI() {
     ): List<Pair<String, String>> {
         val text = fetchTextA(embed, referer) ?: return emptyList()
         val out = LinkedHashMap<String, Pair<String, String>>()
-        Regex("""https?://[^"'\s<>]+\.mp4[^"'\s<>]*""").findAll(text).forEach { m ->
-            val u = m.value.trimEnd('\\')
-            val q = Regex("""(360|480|720|1080)p""").find(u)
-                ?.groupValues?.get(1) ?: "HD"
-            out.putIfAbsent(q, "موفيز لاند ${q}p" to u)
-        }
+        Regex("""https?://[^"'\s<>]+\.mp4(?![A-Za-z0-9])[^"'\s<>]*""")
+            .findAll(text).forEach { m ->
+                val u = m.value.trimEnd('\\')
+                val q = Regex("""(360|480|720|1080)p""").find(u)
+                    ?.groupValues?.get(1) ?: "HD"
+                out.putIfAbsent(q, "موفيز لاند ${q}p" to u)
+            }
         return out.values.toList()
     }
 
     // ---------------------------------------------------------------
-    // Dig machinery (ported from TurkDub — packed-JS unpacker etc.)
+    // Dig machinery (packed-JS unpacker etc.)
     // ---------------------------------------------------------------
     private suspend fun fetchTextA(url: String, referer: String?): String? =
         runCatching {
@@ -690,11 +819,24 @@ class MovizLandProvider : MainAPI() {
     }
 
     private fun extractAllDirects(text: String): List<String> {
-        val clean = unescapeSlashes(text)
+        // Entity-unescape first: ok.ru hides its m3u8 inside
+        // &quot;-escaped JSON; without this the regex emits junk.
+        var clean = unescapeSlashes(text)
+        clean = clean.replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+            .replace("\\u0026", "&")
         val out = LinkedHashSet<String>()
         fun add(u: String) {
-            val t = u.trimEnd('\\')
-            if (t.isNotBlank()) out += t
+            val t = u.trim().trimEnd('\\', '"', '\'')
+            if (t.isBlank()) return
+            if (t.contains("&quot;") || t.contains("&lt;") ||
+                t.contains(" ")
+            ) return
+            if (!t.contains(".m3u8") && !t.contains(".mp4")) return
+            out += t
         }
         Regex("""file\s*:\s*["'](https?://[^"']+)["']""").findAll(clean).forEach {
             add(it.groupValues[1])
@@ -702,13 +844,12 @@ class MovizLandProvider : MainAPI() {
         Regex("""videoUrl\s*=\s*"(https?://[^"]+)"""").findAll(clean).forEach {
             add(it.groupValues[1])
         }
-        Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").findAll(clean).forEach {
-            add(it.value)
-        }
-        Regex("""https?://[^\s"'<>]+\.mp4[^\s"'<>]*""").findAll(clean).forEach {
-            add(it.value)
-        }
-        Regex("""["'](//[^\s"'<>]+\.(?:m3u8|mp4)[^\s"'<>]*)["']""")
+        // (?![A-Za-z0-9]) stops «www.mp4upload.com» matching as .mp4.
+        Regex("""https?://[^\s"'<>\\]+\.m3u8(?![A-Za-z0-9])[^\s"'<>\\]*""")
+            .findAll(clean).forEach { add(it.value) }
+        Regex("""https?://[^\s"'<>\\]+\.mp4(?![A-Za-z0-9])[^\s"'<>\\]*""")
+            .findAll(clean).forEach { add(it.value) }
+        Regex("""["'](//[^\s"'<>\\]+\.(?:m3u8|mp4)(?![A-Za-z0-9])[^\s"'<>\\]*)["']""")
             .findAll(clean).forEach {
                 add("https:" + it.groupValues[1])
             }
@@ -760,6 +901,24 @@ class MovizLandProvider : MainAPI() {
             }
         }
         if (out.isEmpty()) {
+            // JS redirect shell (voe.sx → mirror domain).
+            val redir = Regex(
+                """window\.location(?:\.href)?\s*=\s*['"](https?://[^'"]+)['"]"""
+            ).find(doc)?.groupValues?.get(1)
+            if (!redir.isNullOrBlank()) {
+                val inner = fetchTextA(redir, url)
+                if (inner != null) {
+                    out += extractAllDirects(inner)
+                    if (out.isEmpty()) {
+                        for (unpacked in unpackPackedJs(inner)) {
+                            out += extractAllDirects(unpacked)
+                            if (out.isNotEmpty()) break
+                        }
+                    }
+                }
+            }
+        }
+        if (out.isEmpty()) {
             val src = Regex("""<iframe[^>]+src\s*=\s*["']([^"']+)["']""")
                 .find(doc)?.groupValues?.get(1)
             if (!src.isNullOrBlank() && !src.startsWith("about:") &&
@@ -791,6 +950,9 @@ class MovizLandProvider : MainAPI() {
         val headers = LinkedHashMap<String, String>()
         if (!referer.isNullOrBlank()) headers["Referer"] = asciiSafe(referer)
         headers["User-Agent"] = browserUA
+        val quality = Regex("""(360|480|720|1080)p""").find(directUrl)
+            ?.groupValues?.get(1)?.toIntOrNull()
+            ?: Qualities.Unknown.value
         runCatching {
             callback(
                 newExtractorLink(
@@ -800,13 +962,15 @@ class MovizLandProvider : MainAPI() {
                     if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
                 ) {
                     this.referer = referer?.let { asciiSafe(it) } ?: ""
-                    this.quality = Qualities.Unknown.value
+                    this.quality = quality
                     this.headers = headers
                 }
             )
         }
     }
 
+    /** DEBUG source: unroutable by law — never a playable test clip,
+     *  because the player auto-advances to the next mirror. */
     private suspend fun emitDebug(
         diag: List<String>,
         callback: (ExtractorLink) -> Unit
@@ -816,7 +980,7 @@ class MovizLandProvider : MainAPI() {
                 newExtractorLink(
                     name,
                     "DEBUG " + diag.joinToString(" | "),
-                    "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                    "https://127.0.0.1/movizland-debug.m3u8",
                     ExtractorLinkType.M3U8
                 ) {
                     this.quality = Qualities.Unknown.value

@@ -1,5 +1,11 @@
 // MovizLand CloudStream plugin module.
-version = 5
+// v6 (2026-12-29): site moved moviz.land -> movz.land; wp-json on the
+// old domain is Cloudflare-challenged, so series grouping died and
+// episodes never showed. mainUrl/categories now movz.land; series
+// tags widened (anime tag forms) with normalized grouping + search
+// merge; loadLinks digs every server first (proven host classes),
+// loadExtractor fallback; DEBUG unroutable (was a playable test clip).
+version = 6
 
 android {
     namespace = "com.movizland"

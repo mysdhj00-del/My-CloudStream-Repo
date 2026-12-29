@@ -1,7 +1,6 @@
 package com.movizland
 
 import com.lagradost.cloudstream3.Episode
-import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
@@ -70,6 +69,29 @@ import org.jsoup.nodes.Element
  * DEBUG v7 also carries a per-host outcome trail (h=upbom:ok6,
  * playmogo:cf403/ext0x3) so the next screenshot names each stage.
  *
+ * v8 (2026-12-29, Mohamed's order: «اجعل كل أقسام الموقع تظهر
+ * المسلسلات وأفلام ويظهر كل الصفحات في تمرير الجانبي مثل مسلسلات
+ * رمضان 2021 الي 2026 ولا أريد تكرار البوستر يكفي بوستر واحد يظهر
+ * تحته كل الحلقات»): home rebuilt from a live census — 138 sections
+ * (latest films/series, Ramadan 2026→2021 + مسلسلات رمضان + برامج
+ * رمضان, menu archives aflam/mosalsalat/collections trees, every
+ * category with count >= 10 that is not a spelling-duplicate or a
+ * genre twin, 49 real genres from /browse/). Every section is an
+ * archive with full sideways pagination: per-section cursor +
+ * cross-page seen-set (one poster per series across ALL pages,
+ * grouped by normalized series name), fetch-ahead until 10 fresh
+ * cards (max 4 site pages/call) so an already-seen episode page
+ * never returns an empty row while site pages remain, hasNext from
+ * the pagination next-page link only. Home returns the Brestj way
+ * (newHomePageResponse per section; the explicit
+ * explicit horizontal-list shape is gone) with
+ * sequentialMainPage and per-section failure isolation.
+ * load() learned the two new card targets: /series/{slug}/ hubs
+ * (mosalsalat cards; hub page lists only a couple of episodes, so
+ * load delegates to a matching episode post) and
+ * /assemblies/{slug}/ collections (paginated episode/film posts).
+ * Playback, grouping, Trailer v4 untouched; DEBUG label v8.
+ *
  * Traced live 2026-10-23, re-traced 2026-12-29:
  * - Content = WP posts, ONE per movie / per episode. Titles:
  *   «مشاهده فيلم X» / «مشاهده مسلسل X الحلقة N» (multi-season:
@@ -95,31 +117,157 @@ class MovizLandProvider : MainAPI() {
     override val hasMainPage = true
     override val hasQuickSearch = false
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
+    // 138 home sections: load rows one at a time so a parallel
+    // burst cannot hang or exit the home (HorrorMovies lesson).
+    override var sequentialMainPage = true
 
     private val browserUA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
     private val uaHeaders = mapOf("User-Agent" to browserUA)
 
+    // 138 sections from the 2026-12-29 live census (probe_v8.md):
+    // latest, Ramadan 2026->2021, menu archives, categories, genres.
+    // Every entry is an archive path paginated sideways to its end.
     override val mainPage = mainPageOf(
-        "hub:movies" to "أفلام",
-        "hub:series" to "مسلسلات",
-        "cat:https://movz.land/category/%d8%a3%d9%81%d9%84%d8%a7%d9%85-%d8%a3%d8%ac%d9%86%d8%a8%d9%8a-%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d9%87/" to
-            "أفلام أجنبية مترجمة",
-        "cat:https://movz.land/category/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%b9%d8%b1%d8%a8%d9%8a/" to
-            "أفلام عربي",
-        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b9%d8%b1%d8%a8%d9%8a%d8%a9/" to
-            "مسلسلات عربية",
-        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%aa%d8%b1%d9%83%d9%8a%d8%a9-%d9%85%d8%af%d8%a8%d9%84%d8%ac%d8%a9/" to
-            "مسلسلات تركية مدبلجة",
-        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%aa%d8%b1%d9%83%d9%8a%d8%a9-%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d8%a9/" to
-            "مسلسلات تركية مترجمة",
-        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9/" to
-            "مسلسلات أجنبية",
-        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d9%83%d8%b1%d8%aa%d9%88%d9%86/" to
-            "مسلسلات كرتون",
-        "cat:https://movz.land/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2026/" to
-            "مسلسلات رمضان 2026"
+        "arc:aflam/" to "أحدث الأفلام",
+        "arc:mosalsalat/" to "أحدث المسلسلات",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2026/" to "مسلسلات رمضان 2026",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2025/" to "مسلسلات رمضان 2025",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2024/" to "مسلسلات رمضان 2024",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2023/" to "مسلسلات رمضان 2023",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2022/" to "مسلسلات رمضان 2022",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2021/" to "مسلسلات رمضان 2021",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b1%d9%85%d8%b6%d8%a7%d9%86/" to "مسلسلات رمضان",
+        "arc:category/%d8%a8%d8%b1%d8%a7%d9%85%d8%ac-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2023/" to "برامج رمضان 2023",
+        "arc:category/%d8%a8%d8%b1%d8%a7%d9%85%d8%ac-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2022/" to "برامج رمضان 2022",
+        "arc:category/%d8%a8%d8%b1%d8%a7%d9%85%d8%ac-%d8%b1%d9%85%d8%b6%d8%a7%d9%86-2021/" to "برامج رمضان 2021",
+        "arc:aflam/arabic/" to "افلام عربي",
+        "arc:aflam/foreign/" to "افلام اجنبي",
+        "arc:aflam/turkish/" to "افلام تركي",
+        "arc:aflam/indian/" to "افلام هندي",
+        "arc:aflam/asian/" to "افلام اسيوي",
+        "arc:aflam/anime/" to "افلام انمي مترجمة",
+        "arc:aflam/translated/" to "افلام مترجمة",
+        "arc:aflam/dubbed/" to "افلام مدبلجة",
+        "arc:mosalsalat/arabic/" to "مسلسلات عربي",
+        "arc:mosalsalat/turkish/" to "مسلسلات تركي",
+        "arc:mosalsalat/foreign/" to "مسلسلات اجنبي",
+        "arc:mosalsalat/indian/" to "مسلسلات هندي",
+        "arc:mosalsalat/asian/" to "مسلسلات اسيوي",
+        "arc:mosalsalat/anime/" to "انمي مترجم",
+        "arc:mosalsalat/translated/" to "مسلسلات مترجمة",
+        "arc:mosalsalat/dubbed/" to "مسلسلات مدبلجة",
+        "arc:collections/" to "سلاسل الأفلام",
+        "arc:collections/foreign/" to "سلاسل افلام اجنبية",
+        "arc:collections/arabic/" to "سلاسل افلام عربية",
+        "arc:collections/anime/" to "سلاسل افلام انمي",
+        "arc:collections/turkish/" to "سلاسل افلام تركية",
+        "arc:collections/indian/" to "سلاسل افلام هندية",
+        "arc:collections/asian/" to "سلاسل افلام اسيوية",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b9%d8%b1%d8%a8%d9%8a%d8%a9/" to "مسلسلات عربية",
+        "arc:category/movies/%d8%a3%d9%81%d9%84%d8%a7%d9%85-%d8%a3%d8%ac%d9%86%d8%a8%d9%8a-%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d9%87/" to "افلام اجنبية",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%a7%d9%87%d9%88%d8%a7%d9%83/" to "مسلسلات اهواك",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9/" to "مسلسلات اجنبية",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%aa%d8%b1%d9%83%d9%8a%d8%a9-%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d8%a9/" to "مسلسلات تركية مترجمة",
+        "arc:category/kids/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d9%83%d8%b1%d8%aa%d9%88%d9%86/" to "مسلسلات كرتون",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%aa%d8%b1%d9%83%d9%8a%d8%a9-%d9%85%d8%af%d8%a8%d9%84%d8%ac%d8%a9/" to "مسلسلات تركية مدبلجة",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d9%85%d8%b5%d8%b1%d9%8a%d8%a9/" to "مسلسلات مصرية",
+        "arc:category/kids/%d8%a7%d9%84%d9%85%d8%ad%d9%82%d9%82-%d9%83%d9%88%d9%86%d8%a7%d9%86-%d9%85%d8%aa%d8%b1%d8%ac%d9%85/" to "المحقق كونان مترجم",
+        "arc:category/kids/%d9%88%d9%86-%d8%a8%d9%8a%d8%b3-%d9%85%d8%aa%d8%b1%d8%ac%d9%85/" to "ون بيس مترجم",
+        "arc:category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d9%87%d9%86%d8%af%d9%8a%d8%a9/" to "افلام هندية",
+        "arc:category/kids/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d9%83%d8%b1%d8%aa%d9%88%d9%86/" to "افلام كرتون",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%a7%d8%b3%d9%8a%d9%88%d9%8a%d8%a9/" to "مسلسلات اسيوية",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d9%82%d8%b5%d9%8a%d8%b1%d8%a9/" to "مسلسلات قصيرة",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%a7%d9%86%d9%85%d9%8a/" to "مسلسلات انمي",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%aa%d8%b1%d9%83%d9%8a%d8%a9/" to "مسلسلات تركية",
+        "arc:category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9-2025/" to "افلام اجنبية 2025",
+        "arc:category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9-2026/" to "افلام اجنبية 2026",
+        "arc:category/%d9%86%d8%a7%d8%b1%d9%88%d8%aa%d9%88-%d8%b4%d9%8a%d8%a8%d9%88%d8%af%d9%86-%d9%85%d8%aa%d8%b1%d8%ac%d9%85/" to "ناروتو شيبودن مترجم",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d9%87%d9%86%d8%af%d9%8a%d8%a9/" to "مسلسلات هندية",
+        "arc:category/%d8%a8%d8%b1%d8%a7%d9%85%d8%ac-%d8%aa%d9%84%d9%81%d8%b2%d9%8a%d9%88%d9%86%d9%8a%d8%a9-tv-shows/" to "برامج تلفزيونية - TV Shows",
+        "arc:category/%d9%85%d8%b3%d8%b1%d8%ad%d9%8a%d8%a7%d8%aa/" to "مسرحيات",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d9%87%d9%86%d8%af%d9%8a%d8%a9-%d9%85%d8%af%d8%a8%d9%84%d8%ac%d8%a9/" to "مسلسلات هندية مدبلجة",
+        "arc:category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%a7%d9%88%d9%86-%d9%84%d8%a7%d9%8a%d9%86-2021/" to "افلام اون لاين 2021",
+        "arc:category/%d9%85%d9%86-%d8%a7%d9%84%d9%86%d8%b8%d8%b1%d8%a9-%d8%a7%d9%84%d8%ab%d8%a7%d9%86%d9%8a%d8%a9-%d9%85%d8%af%d8%a8%d9%84%d8%ac/" to "من النظرة الثانية مدبلج",
+        "arc:category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9-2022/" to "افلام اجنبية 2022",
+        "arc:category/%d8%a3%d9%81%d9%84%d8%a7%d9%85-%d8%a3%d9%81%d9%84%d8%a7%d9%85-%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d9%87-2027/" to "أفلام مترجمه 2027",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84-the-walking-dead-%d8%ac%d9%85%d9%8a%d8%b9-%d8%a7%d9%84%d9%85%d9%88%d8%a7%d8%b3%d9%85/" to "مسلسل The Walking Dead جميع المواسم",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84-the-vampire-diaries-%d8%ac%d9%85%d9%8a%d8%b9-%d8%a7%d9%84%d9%85%d9%88%d8%a7%d8%b3%d9%85/" to "مسلسل The Vampire Diaries جميع المواسم",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b9%d8%b1%d8%a8%d9%8a%d8%a9-2023/" to "مسلسلات عربية 2023",
+        "arc:category/hunter-x-hunter-%d9%85%d8%aa%d8%b1%d8%ac%d9%85/" to "Hunter X Hunter مترجم",
+        "arc:category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d9%85%d8%af%d8%a8%d9%84%d8%ac%d8%a9-%d9%83%d8%a7%d9%85%d9%84%d9%87/" to "افلام اجنبى مدبلجة",
+        "arc:category/%d8%a7%d9%81%d9%84%d8%a7%d9%85/" to "افلام",
+        "arc:category/movies/%d8%a3%d9%81%d9%84%d8%a7%d9%85-%d8%b5%d9%8a%d9%86%d9%8a/" to "أفلام صيني",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84-the-100-%d8%ac%d9%85%d9%8a%d8%b9-%d8%a7%d9%84%d9%85%d9%88%d8%a7%d8%b3%d9%85/" to "مسلسل The 100 جميع المواسم",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84-vikings-%d8%ac%d9%85%d9%8a%d8%b9-%d8%a7%d9%84%d9%85%d9%88%d8%a7%d8%b3%d9%85/" to "مسلسل Vikings جميع المواسم",
+        "arc:category/movies/%d8%a3%d9%81%d9%84%d8%a7%d9%85-%d9%83%d9%88%d8%b1%d9%8a/" to "أفلام كوري",
+        "arc:category/kids/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%a7%d9%86%d9%85%d9%8a/" to "افلام انمي",
+        "arc:category/%d9%82%d8%a7%d8%aa%d9%84-%d8%a7%d9%84%d8%b4%d9%8a%d8%a7%d8%b7%d9%8a%d9%86-%d9%85%d8%aa%d8%b1%d8%ac%d9%85/" to "قاتل الشياطين مترجم",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84-superman-and-lois-%d8%ac%d9%85%d9%8a%d8%b9-%d8%a7%d9%84%d9%85%d9%88%d8%a7%d8%b3%d9%85/" to "مسلسل Superman and Lois جميع المواسم",
+        "arc:category/boruto-naruto-next-generations-%d9%85%d8%aa%d8%b1%d8%ac%d9%85/" to "Boruto Naruto Next Generations مترجم",
+        "arc:category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%b9%d8%b1%d8%a8%d9%8a%d8%a9-2022/" to "افلام عربية 2022",
+        "arc:category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%aa%d8%b1%d9%83%d9%8a%d8%a9/" to "افلام تركية",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84-spartacus-%d8%ac%d9%85%d9%8a%d8%b9-%d8%a7%d9%84%d9%85%d9%88%d8%a7%d8%b3%d9%85/" to "مسلسل Spartacus جميع المواسم",
+        "arc:category/movies/%d8%a3%d9%81%d9%84%d8%a7%d9%85-%d9%8a%d8%a7%d8%a8%d8%a7%d9%86%d9%8a/" to "أفلام ياباني",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%b5%d9%8a%d9%86%d9%8a/" to "مسلسلات صيني",
+        "arc:category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9-2023/" to "افلام اجنبية 2023",
+        "arc:category/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%b9%d8%b1%d8%a8%d9%8a%d8%a9-2025/" to "افلام عربية 2025",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84-tulsa-king-%d8%ac%d9%85%d9%8a%d8%b9-%d8%a7%d9%84%d9%85%d9%88%d8%a7%d8%b3%d9%85/" to "مسلسل Tulsa King جميع المواسم",
+        "arc:category/series/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d9%83%d9%88%d8%b1%d9%8a/" to "مسلسلات كوري",
+        "arc:category/%d9%85%d8%b3%d9%84%d8%b3%d9%84-silo-%d8%ac%d9%85%d9%8a%d8%b9-%d8%a7%d9%84%d9%85%d9%88%d8%a7%d8%b3%d9%85/" to "مسلسل Silo جميع المواسم",
+        "arc:category/dragon-ball-%d9%85%d8%aa%d8%b1%d8%ac%d9%85/" to "Dragon Ball مترجم",
+        "arc:category/kids/%d8%a7%d9%84%d8%a3%d9%88%d9%86%d8%a7/" to "الأونا",
+        "arc:genre/%D8%AF%D8%B1%D8%A7%D9%85%D8%A7/" to "دراما",
+        "arc:genre/%D8%A7%D9%83%D8%B4%D9%86/" to "اكشن",
+        "arc:genre/%D9%83%D9%88%D9%85%D9%8A%D8%AF%D9%8A/" to "كوميدي",
+        "arc:genre/%D8%AC%D8%B1%D9%8A%D9%85%D8%A9/" to "جريمة",
+        "arc:genre/%D8%A7%D8%AB%D8%A7%D8%B1%D8%A9/" to "اثارة",
+        "arc:genre/%D8%B1%D9%88%D9%85%D8%A7%D9%86%D8%B3%D9%8A/" to "رومانسي",
+        "arc:genre/%D8%BA%D9%85%D9%88%D8%B6/" to "غموض",
+        "arc:genre/%D8%B1%D8%B9%D8%A8/" to "رعب",
+        "arc:genre/%D9%85%D8%BA%D8%A7%D9%85%D8%B1%D8%A9/" to "مغامرة",
+        "arc:genre/%D8%B9%D8%A7%D8%A6%D9%84%D9%8A/" to "عائلي",
+        "arc:genre/%D9%81%D8%A7%D9%86%D8%AA%D8%A7%D8%B2%D9%8A%D8%A7/" to "فانتازيا",
+        "arc:genre/%D8%AA%D8%A7%D8%B1%D9%8A%D8%AE%D9%8A/" to "تاريخي",
+        "arc:genre/%D8%A7%D9%86%D9%8A%D9%85%D9%8A%D8%B4%D9%86/" to "انيميشن",
+        "arc:genre/%D9%88%D8%AB%D8%A7%D8%A6%D9%82%D9%8A/" to "وثائقي",
+        "arc:genre/%D8%AD%D8%B1%D8%A8%D9%8A/" to "حربي",
+        "arc:genre/%D8%AE%D9%8A%D8%A7%D9%84/" to "خيال",
+        "arc:genre/%D8%AE%D9%8A%D8%A7%D9%84-%D8%B9%D9%84%D9%85%D9%8A/" to "خيال علمي",
+        "arc:genre/%D9%85%D8%AF%D8%A8%D9%84%D8%AC/" to "مدبلج",
+        "arc:genre/netflix/" to "NETFLIX",
+        "arc:genre/%D8%B3%D9%8A%D8%B1%D8%A9-%D8%B0%D8%A7%D8%AA%D9%8A%D8%A9/" to "سيرة ذاتية",
+        "arc:genre/%D8%B4%D9%88%D9%86%D9%8A%D9%86/" to "شونين",
+        "arc:genre/%D8%B1%D9%85%D8%B6%D8%A7%D9%86/" to "رمضان",
+        "arc:genre/%D8%B3%D9%8A%D9%86%D9%8A%D9%86/" to "سينين",
+        "arc:genre/%D9%85%D9%88%D8%B3%D9%8A%D9%82%D9%8A/" to "موسيقي",
+        "arc:genre/%D8%B1%D9%8A%D8%A7%D8%B6%D9%8A/" to "رياضي",
+        "arc:genre/%D8%AE%D8%A7%D8%B1%D9%82-%D9%84%D9%84%D8%B7%D8%A8%D9%8A%D8%B9%D8%A9/" to "خارق للطبيعة",
+        "arc:genre/%D8%B3%D8%A7%D9%85%D9%88%D8%B1%D8%A7%D9%8A/" to "ساموراي",
+        "arc:genre/%D9%82%D8%B5%D9%8A%D8%B1/" to "قصير",
+        "arc:genre/%D9%81%D9%86%D9%88%D9%86-%D9%82%D8%AA%D8%A7%D9%84%D9%8A%D8%A9/" to "فنون قتالية",
+        "arc:genre/%D8%A7%D9%84%D8%B3%D9%81%D8%B1-%D8%B9%D8%A8%D8%B1-%D8%A7%D9%84%D8%B2%D9%85%D9%86/" to "السفر عبر الزمن",
+        "arc:genre/%D8%AA%D8%B4%D9%88%D9%8A%D9%82/" to "تشويق",
+        "arc:genre/%D8%BA%D8%B1%D8%A8%D9%8A/" to "غربي",
+        "arc:genre/%D9%85%D8%B3%D8%A7%D8%A8%D9%82%D8%A7%D8%AA/" to "مسابقات",
+        "arc:genre/%D8%AA%D8%B1%D9%81%D9%8A%D9%87%D9%8A/" to "ترفيهي",
+        "arc:genre/stand-up/" to "Stand Up",
+        "arc:genre/%D9%81%D9%8A%D9%84%D9%85-%D8%AA%D9%84%D9%81%D8%B2%D9%8A%D9%88%D9%86%D9%8A/" to "فيلم تلفزيوني",
+        "arc:genre/%D8%A7%D8%B7%D9%81%D8%A7%D9%84/" to "اطفال",
+        "arc:genre/%D9%81%D9%86%D9%8A/" to "فني",
+        "arc:genre/%D8%A5%D8%B3%D9%8A%D9%83%D8%A7%D9%8A/" to "إسيكاي",
+        "arc:genre/%D8%AF%D9%85%D9%88%D9%8A/" to "دموي",
+        "arc:genre/%D8%B4%D8%B1%D9%8A%D8%AD%D8%A9-%D9%85%D9%86-%D8%A7%D9%84%D8%AD%D9%8A%D8%A7%D8%A9/" to "شريحة من الحياة",
+        "arc:genre/%D9%85%D8%AF%D8%B1%D8%B3%D9%8A/" to "مدرسي",
+        "arc:genre/%D8%B9%D8%B3%D9%83%D8%B1%D9%8A/" to "عسكري",
+        "arc:genre/%D8%A3%D9%81%D9%84%D8%A7%D9%85-2026/" to "أفلام 2026",
+        "arc:genre/%D9%86%D9%81%D8%B3%D9%8A/" to "نفسي",
+        "arc:genre/%D8%B3%D8%A7%D8%AE%D8%B1/" to "ساخر",
+        "arc:genre/%D9%85%D9%8A%D9%83%D8%A7/" to "ميكا",
+        "arc:genre/%D8%AE%D9%8A%D8%A7%D9%84-%D8%B9%D9%84%D9%85%D9%8A-%D9%88%D9%81%D8%A7%D9%86%D8%AA%D8%A7%D8%B2%D9%8A%D8%A7/" to "خيال علمي وفانتازيا",
+        "arc:genre/%D9%83%D8%B1%D8%AA%D9%88%D9%86/" to "كرتون",
+        "arc:genre/%D8%A7%D9%86%D9%85%D9%8A/" to "انمي"
     )
 
     // ---------------------------------------------------------------
@@ -216,6 +364,16 @@ class MovizLandProvider : MainAPI() {
 
     private fun toCard(rawTitle: String, url: String, poster: String?): SearchResponse? {
         if (url.isBlank()) return null
+        // Series hub (/series/{slug}/) and collection
+        // (/assemblies/{slug}/) cards open an episode list.
+        val path = url.substringAfter(mainUrl, url)
+        if (path.startsWith("/series/") || path.startsWith("/assemblies/")) {
+            val display = cleanHtml(rawTitle).trim()
+            if (display.isBlank()) return null
+            return newTvSeriesSearchResponse(display, url) {
+                this.posterUrl = poster
+            }
+        }
         val (display, isSeries) = cardDisplayName(rawTitle)
         if (display.isBlank()) return null
         return if (isSeries) {
@@ -236,55 +394,81 @@ class MovizLandProvider : MainAPI() {
         return toCard(title, url, poster)
     }
 
-    /** One card per series (episode posts collapse to one card). */
+    /** One poster per series: episode posts collapse to one card,
+     *  keyed by the normalized series name (spelling variants and
+     *  dub/sub uploads of one show share the key). */
+    private fun cardKey(card: SearchResponse): String =
+        normKey(card.name) + "|" + card.type
+
     private fun dedupCards(cards: List<SearchResponse>): List<SearchResponse> {
         val seen = HashSet<String>()
-        return cards.filter { seen.add(it.name + "|" + it.type) }
+        return cards.filter { seen.add(cardKey(it)) }
     }
 
     // ---------------------------------------------------------------
     // Home / listings
     // ---------------------------------------------------------------
+    // Per-section sideways-scroll state: the next site page to fetch
+    // and every card key already shown, so a poster never repeats
+    // across pages and the scroll reaches the archive's real end.
+    // Fetch-ahead: one call keeps fetching site pages until it holds
+    // 10 fresh cards (max 4 site pages), because an episode-heavy
+    // page can be all already-seen series. hasNext comes only from
+    // the pagination next-page link.
+    private class SectionState {
+        var nextSitePage = 1
+        val seen = HashSet<String>()
+    }
+
+    private val sectionStates = HashMap<String, SectionState>()
+
     override suspend fun getMainPage(
         page: Int,
         request: MainPageRequest
     ): HomePageResponse {
         val data = request.data
-        return when {
-            data.startsWith("hub:") -> {
-                if (page > 1) return newHomePageResponse(emptyList(), false)
-                val hub = data.removePrefix("hub:")
-                val doc = app.get("$mainUrl/$hub/", headers = uaHeaders).document
-                val lists = mutableListOf<HomePageList>()
-                for (sec in doc.select(".movie-section").take(7)) {
-                    val heading = sec.selectFirst(".movie-section-heading")
-                        ?.text()?.trim()
-                        ?.removeSuffix("عرض الكل")?.trim().orEmpty()
-                    if (heading.isBlank()) continue
-                    val cards = dedupCards(
-                        sec.select(".movie-slide").mapNotNull { dataCard(it) }
-                    ).take(24)
-                    if (cards.isNotEmpty()) {
-                        lists += HomePageList(heading, cards, isHorizontalImages = true)
-                    }
-                }
-                newHomePageResponse(lists, false)
-            }
-            data.startsWith("cat:") -> {
-                val base = data.removePrefix("cat:")
-                val url = if (page <= 1) base else base + "page/$page/"
-                val doc = app.get(url, headers = uaHeaders).document
-                val cards = dedupCards(
-                    doc.select(".archive-card").mapNotNull { dataCard(it) }
-                )
-                val hasNext = doc.select("a[href*=/page/${page + 1}/]").isNotEmpty()
-                newHomePageResponse(
-                    listOf(HomePageList(request.name, cards, isHorizontalImages = true)),
-                    hasNext
-                )
-            }
-            else -> newHomePageResponse(emptyList(), false)
+        if (!data.startsWith("arc:")) {
+            return newHomePageResponse(request.name, emptyList(), false)
         }
+        val base = "$mainUrl/" + data.removePrefix("arc:")
+        val state = synchronized(sectionStates) {
+            if (page <= 1) {
+                SectionState().also { sectionStates[data] = it }
+            } else {
+                sectionStates.getOrPut(data) {
+                    SectionState().apply { nextSitePage = page }
+                }
+            }
+        }
+        val fresh = mutableListOf<SearchResponse>()
+        var hasNext = false
+        var fetches = 0
+        try {
+            while (fresh.size < 10 && fetches < 4) {
+                val sitePage = state.nextSitePage
+                val url = if (sitePage <= 1) base
+                else base + "page/$sitePage/"
+                val doc = app.get(url, headers = uaHeaders).document
+                fetches++
+                state.nextSitePage = sitePage + 1
+                val cards = doc.select(".archive-card")
+                    .mapNotNull { dataCard(it) }
+                for (card in cards) {
+                    if (state.seen.add(cardKey(card))) fresh += card
+                }
+                hasNext = cards.isNotEmpty() &&
+                    doc.select("a[href*=/page/${sitePage + 1}/]")
+                        .isNotEmpty()
+                if (!hasNext) break
+            }
+        } catch (_: Exception) {
+            // One dead/slow section must not take the home down.
+            if (fresh.isEmpty()) {
+                return newHomePageResponse(request.name, emptyList(), false)
+            }
+            hasNext = false
+        }
+        return newHomePageResponse(request.name, fresh, hasNext)
     }
 
     // ---------------------------------------------------------------
@@ -494,7 +678,206 @@ class MovizLandProvider : MainAPI() {
     // ---------------------------------------------------------------
     // Load (movie / series page)
     // ---------------------------------------------------------------
+    /** Series hub card (/series/{slug}/, mosalsalat sections): the
+     *  hub page itself lists only a couple of episode posts among
+     *  sidebar cards, so delegate to a matching episode post — the
+     *  proven tag-core + search-merge grouping builds the full list. */
+    private suspend fun loadSeriesHub(url: String): LoadResponse {
+        var name = "MovizLand"
+        var poster: String? = null
+        var plot: String? = null
+        var episodeUrl: String? = null
+        runCatching {
+            val doc = app.get(url, headers = uaHeaders).document
+            poster = doc.selectFirst("meta[property=og:image]")
+                ?.attr("content")?.ifBlank { null }
+            plot = doc.selectFirst("meta[property=og:description]")
+                ?.attr("content")?.ifBlank { null }
+            val ogTitle = doc.selectFirst("meta[property=og:title]")
+                ?.attr("content")?.let { cleanHtml(it) }.orEmpty()
+            if (ogTitle.isNotBlank()) {
+                // «مسلسل اشرف تيك مترجم كامل جميع الحلقات | موفيز لاند»
+                name = stripWatchPrefix(
+                    ogTitle.substringBefore("|")
+                        .replace(
+                            Regex(
+                                """\s+(مترجم|مدبلج|كامل|كاملة|جميع الحلقات|HD)+\s*$"""
+                            ), ""
+                        ).trim()
+                )
+            }
+            val key = normKey(name)
+            if (key.isNotBlank()) {
+                for (el in doc.select(".archive-card")) {
+                    val cardUrl = el.attr("data-url")
+                    val cardTitle = el.attr("data-title")
+                    if (cardUrl.isBlank() || cardTitle.isBlank()) continue
+                    val inf = parseEpTitle(cardTitle) ?: continue
+                    val epKey = normKey(inf.series)
+                    if (epKey == key ||
+                        (key.length >= 3 && epKey.contains(key)) ||
+                        (epKey.length >= 3 && key.contains(epKey))
+                    ) {
+                        episodeUrl = cardUrl
+                        break
+                    }
+                }
+            }
+        }
+        episodeUrl?.let { return load(it) }
+        // Fallback: wp-json search for an episode post of this series.
+        val key = normKey(name)
+        if (key.isNotBlank()) {
+            val searchName = name.removePrefix("مسلسل").trim()
+                .ifBlank { name }
+            val q = java.net.URLEncoder.encode(searchName, "UTF-8")
+            val text = wpJson(
+                "posts?search=$q&per_page=30&_fields=link,title"
+            )
+            runCatching {
+                val arr = JSONArray(text ?: "[]")
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val title = o.optJSONObject("title")
+                        ?.optString("rendered").orEmpty()
+                    val inf = parseEpTitle(title) ?: continue
+                    val epKey = normKey(inf.series)
+                    if (epKey == key ||
+                        (key.length >= 3 && epKey.contains(key)) ||
+                        (epKey.length >= 3 && key.contains(epKey))
+                    ) {
+                        return load(o.optString("link"))
+                    }
+                }
+            }
+        }
+        return newTvSeriesLoadResponse(
+            name, url, TvType.TvSeries, emptyList()
+        ) {
+            this.posterUrl = poster
+            this.backgroundPosterUrl = poster
+            this.plot = plot
+        }
+    }
+
+    /** Collection card (/assemblies/{slug}/, سلاسل الأفلام): the
+     *  assembly paginates its episode/film posts (Bleach: 14 pages).
+     *  Collect them all (cap 25 pages) as one episode list, sorted
+     *  by (season, episode) when titles parse, else page order. */
+    private suspend fun loadAssembly(url: String): LoadResponse {
+        val base = url.trimEnd('/') + "/"
+        var name = "MovizLand"
+        var poster: String? = null
+        var plot: String? = null
+        data class AsmPost(
+            val link: String,
+            val title: String,
+            val season: Int,
+            val episode: Int,
+            val variant: String,
+            val idx: Int
+        )
+        val posts = mutableListOf<AsmPost>()
+        val seenLinks = HashSet<String>()
+        var idx = 0
+        for (p in 1..25) {
+            val pageUrl = if (p <= 1) base else base + "page/$p/"
+            val doc = runCatching {
+                app.get(pageUrl, headers = uaHeaders).document
+            }.getOrNull() ?: break
+            if (p == 1) {
+                poster = doc.selectFirst("meta[property=og:image]")
+                    ?.attr("content")?.ifBlank { null }
+                plot = doc.selectFirst("meta[property=og:description]")
+                    ?.attr("content")?.ifBlank { null }
+                val ogTitle = doc.selectFirst("meta[property=og:title]")
+                    ?.attr("content")?.let { cleanHtml(it) }.orEmpty()
+                if (ogTitle.isNotBlank()) {
+                    // «سلسلة افلام بليتش Bleach كاملة مترجمة | موفيز لاند»
+                    name = ogTitle.substringBefore("|")
+                        .replace(Regex("""\s*الحلقة\s*$"""), "")
+                        .replace(
+                            Regex(
+                                """\s+(كاملة|كامل|مترجمة|مترجم|مدبلجة|مدبلج|HD)+\s*$"""
+                            ), ""
+                        ).trim().ifBlank { ogTitle }
+                }
+            }
+            var cardsHere = 0
+            for (el in doc.select(".archive-card")) {
+                val cardUrl = el.attr("data-url")
+                val cardTitle = el.attr("data-title")
+                if (cardUrl.isBlank() || cardTitle.isBlank()) continue
+                if (!seenLinks.add(cardUrl)) continue
+                cardsHere++
+                val inf = parseEpTitle(cardTitle)
+                posts += AsmPost(
+                    cardUrl, cleanHtml(cardTitle),
+                    inf?.season ?: 0, inf?.episode ?: 0,
+                    variantOf(cardTitle), idx++
+                )
+            }
+            val hasNext = cardsHere > 0 &&
+                doc.select("a[href*=/page/${p + 1}/]").isNotEmpty()
+            if (!hasNext) break
+        }
+        val parsed = posts.filter { it.episode > 0 }
+        val episodes = if (parsed.size >= posts.size / 2 && parsed.isNotEmpty()) {
+            val seenEp = HashSet<Triple<Int, Int, String>>()
+            val unique = parsed.filter {
+                seenEp.add(Triple(it.season, it.episode, it.variant))
+            }.sortedWith(
+                compareBy({ it.season }, { it.episode }, { it.idx })
+            )
+            val multiSeason = unique.map { it.season }.distinct().size > 1
+            val variantCounts = unique
+                .groupingBy { it.season to it.episode }.eachCount()
+            unique.map { ep ->
+                newEpisode(ep.link) {
+                    val baseName = if (multiSeason) {
+                        "الموسم ${ep.season} — الحلقة ${ep.episode}"
+                    } else {
+                        "الحلقة ${ep.episode}"
+                    }
+                    this.name = if (
+                        (variantCounts[ep.season to ep.episode] ?: 0) > 1
+                    ) {
+                        when (ep.variant) {
+                            "dub" -> "$baseName (مدبلجة)"
+                            "sub" -> "$baseName (مترجمة)"
+                            else -> baseName
+                        }
+                    } else baseName
+                    this.season = ep.season
+                    this.episode = ep.episode
+                }
+            }
+        } else {
+            posts.mapIndexed { i, post ->
+                newEpisode(post.link) {
+                    this.name = cardDisplayName(post.title).first
+                        .ifBlank { post.title }
+                    this.season = 1
+                    this.episode = i + 1
+                }
+            }
+        }
+        return newTvSeriesLoadResponse(
+            name, url, TvType.TvSeries, episodes
+        ) {
+            this.posterUrl = poster
+            this.backgroundPosterUrl = poster
+            this.plot = plot
+            this.trailers = trailerFor(
+                name, isSeries = true, acceptPv = false
+            )
+        }
+    }
+
     override suspend fun load(url: String): LoadResponse {
+        val path = url.substringAfter(mainUrl, url)
+        if (path.startsWith("/series/")) return loadSeriesHub(url)
+        if (path.startsWith("/assemblies/")) return loadAssembly(url)
         val slug = url.trimEnd('/').substringAfterLast('/')
         var poster: String? = null
         var plot: String? = null
@@ -701,7 +1084,7 @@ class MovizLandProvider : MainAPI() {
         }.getOrNull()
         if (doc == null) {
             emitDebug(
-                listOf("Moviz v7", "watch-fail"), callback
+                listOf("Moviz v8", "watch-fail"), callback
             )
             return true
         }
@@ -786,7 +1169,7 @@ class MovizLandProvider : MainAPI() {
         }
         emitDebug(
             listOf(
-                "Moviz v7", "srv=${embeds.size}", "ext=$extCount",
+                "Moviz v8", "srv=${embeds.size}", "ext=$extCount",
                 "dig=$digCount", "up=$upCount", "skip=$skipped",
                 "t=${secs}s", "h=$trailText"
             ),

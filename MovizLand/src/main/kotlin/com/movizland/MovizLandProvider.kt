@@ -52,6 +52,24 @@ import org.jsoup.nodes.Element
  * emission target + deadline. DEBUG is unroutable (127.0.0.1),
  * labelled v6, always emitted last.
  *
+ * v7 (2026-12-29): Korra episodes confirmed on-device, but film
+ * playback still failed («Fight Against Evil 3»: srv=4 ext=0 dig=0
+ * up=3, player auto-advanced to the unroutable DEBUG). Traced live:
+ * the 4 servers are 1 upbom + 3 playmogo; playmogo answers a
+ * Cloudflare 403 challenge to dig, loadExtractor AND the relay, so
+ * dig/ext=0 is the wall, not a parser miss. The up=3 links are
+ * upbom's direct mp4s on cdn198.upbom.cam, which 302 to
+ * https://sNNNdN.dl365s.com — and some dl365s nodes (s204d1, s202d1,
+ * s303d1 for this film) empty-reply every HTTPS request (6/6 curl
+ * exit 52) while plain HTTP on the same nodes serves 206 + ftyp
+ * (6/6); other nodes (s302d6) serve both. The newest films are
+ * upbom-ONLY (srv=1), so this broke the whole class. The embed's
+ * ?h= parameter is base64 of the final dl365s host, so v7 rewrites
+ * each upbom mp4 to http://<final-host>/download/... (CloudStream
+ * allows cleartext) and appends the https form after, per quality.
+ * DEBUG v7 also carries a per-host outcome trail (h=upbom:ok6,
+ * playmogo:cf403/ext0x3) so the next screenshot names each stage.
+ *
  * Traced live 2026-10-23, re-traced 2026-12-29:
  * - Content = WP posts, ONE per movie / per episode. Titles:
  *   «مشاهده فيلم X» / «مشاهده مسلسل X الحلقة N» (multi-season:
@@ -683,7 +701,7 @@ class MovizLandProvider : MainAPI() {
         }.getOrNull()
         if (doc == null) {
             emitDebug(
-                listOf("Moviz v6", "watch-fail"), callback
+                listOf("Moviz v7", "watch-fail"), callback
             )
             return true
         }
@@ -715,6 +733,15 @@ class MovizLandProvider : MainAPI() {
         var digCount = 0
         var upCount = 0
         var skipped = 0
+        // Per-host outcome trail for the DEBUG line, aggregated:
+        // upbom:ok6, playmogo:cf403/ext0x3, 1vid:ok1, voe:empty/ext0.
+        val trail = LinkedHashMap<String, Int>()
+        fun note(host: String, outcome: String) {
+            val short = host.removePrefix("www.").substringBefore(".")
+                .ifBlank { "?" }
+            val key = "$short:$outcome"
+            trail[key] = (trail[key] ?: 0) + 1
+        }
         val counting: (ExtractorLink) -> Unit = { link ->
             emitted++
             callback(link)
@@ -723,70 +750,135 @@ class MovizLandProvider : MainAPI() {
             val elapsed = System.currentTimeMillis() - t0
             if (emitted >= 10 || elapsed > 35_000) {
                 skipped++
+                note(hostOf(src), "skip")
                 continue
             }
             val host = hostOf(src)
             if (host.contains("upbom")) {
-                val directs = digUpbom(src, watchUrl)
+                val (directs, why) = digUpbom(src, watchUrl)
                 for (d in directs) {
                     emitDirect(d.first, d.second, src, counting)
                     upCount++
                 }
+                note(host, if (directs.isEmpty()) why else "ok${directs.size}")
                 continue
             }
-            val directs = digAllForDirects(src, watchUrl)
+            val (directs, why) = digAllForDirects(src, watchUrl)
             if (directs.isNotEmpty()) {
                 for (d in directs) {
                     emitDirect(label, d, src, counting)
                     digCount++
                 }
+                note(host, "ok${directs.size}")
                 continue
             }
             val before = emitted
             runCatching {
                 loadExtractor(src, watchUrl, subtitleCallback, counting)
             }
-            extCount += emitted - before
+            val extHere = emitted - before
+            extCount += extHere
+            note(host, "$why/ext$extHere")
         }
         val secs = (System.currentTimeMillis() - t0) / 1000
+        val trailText = trail.entries.joinToString(",") { (k, n) ->
+            if (n > 1) "${k}x$n" else k
+        }
         emitDebug(
             listOf(
-                "Moviz v6", "srv=${embeds.size}", "ext=$extCount",
+                "Moviz v7", "srv=${embeds.size}", "ext=$extCount",
                 "dig=$digCount", "up=$upCount", "skip=$skipped",
-                "t=${secs}s"
+                "t=${secs}s", "h=$trailText"
             ),
             callback
         )
         return true
     }
 
-    /** upbom embed page lists direct mp4s (per quality) in plain HTML. */
+    /** upbom embed page lists direct mp4s (per quality) in plain HTML
+     *  on cdnNNN.upbom.cam, which 302-redirects to a dl365s.com node.
+     *  Some dl365s nodes empty-reply every HTTPS request while plain
+     *  HTTP serves the file (proven 2026-12-29, Fight Against Evil 3:
+     *  https 6/6 connection-closed, http 6/6 206). The ?h= parameter
+     *  is base64 of the final host, so emit http://<final-host>/...
+     *  first and the https form after it, per quality descending. */
     private suspend fun digUpbom(
         embed: String,
         referer: String
-    ): List<Pair<String, String>> {
-        val text = fetchTextA(embed, referer) ?: return emptyList()
-        val out = LinkedHashMap<String, Pair<String, String>>()
+    ): Pair<List<Pair<String, String>>, String> {
+        val res = fetchTextA(embed, referer)
+            ?: return emptyList<Pair<String, String>>() to "fail"
+        if (res.code != 200) {
+            return emptyList<Pair<String, String>>() to outcomeOf(res)
+        }
+        val byQuality = LinkedHashMap<String, Pair<String, String>>()
+        val httpsAlt = LinkedHashMap<String, String>()
         Regex("""https?://[^"'\s<>]+\.mp4(?![A-Za-z0-9])[^"'\s<>]*""")
-            .findAll(text).forEach { m ->
+            .findAll(res.text).forEach { m ->
                 val u = m.value.trimEnd('\\')
                 val q = Regex("""(360|480|720|1080)p""").find(u)
                     ?.groupValues?.get(1) ?: "HD"
-                out.putIfAbsent(q, "موفيز لاند ${q}p" to u)
+                if (byQuality.containsKey(q)) return@forEach
+                var finalUrl = u
+                val hParam = Regex("""[?&]h=([A-Za-z0-9+/=_-]+)""")
+                    .find(u)?.groupValues?.get(1)
+                if (!hParam.isNullOrBlank()) {
+                    val finalHost = runCatching {
+                        val padded = hParam +
+                            "=".repeat((4 - hParam.length % 4) % 4)
+                        String(
+                            android.util.Base64.decode(
+                                padded, android.util.Base64.DEFAULT
+                            ),
+                            Charsets.UTF_8
+                        ).trim().lowercase()
+                    }.getOrNull()
+                    if (finalHost != null &&
+                        Regex("""[a-z0-9.-]+\.[a-z]{2,}""")
+                            .matches(finalHost)
+                    ) {
+                        val path = u.replace(
+                            Regex("""^https?://[^/]+"""), ""
+                        ).substringBefore("?")
+                        finalUrl = "http://$finalHost$path"
+                        httpsAlt[q] = "https://$finalHost$path"
+                    }
+                }
+                byQuality[q] = "موفيز لاند ${q}p" to finalUrl
             }
-        return out.values.toList()
+        val sorted = byQuality.entries.sortedByDescending {
+            it.key.toIntOrNull() ?: 0
+        }
+        val out = mutableListOf<Pair<String, String>>()
+        for ((_, pair) in sorted) out += pair
+        for ((q, pair) in sorted) {
+            httpsAlt[q]?.let { out += (pair.first + " https") to it }
+        }
+        return out to if (out.isEmpty()) "empty" else "ok"
     }
+
+    private data class FetchRes(val code: Int, val text: String)
+
+    /** DEBUG outcome word for a failed embed fetch: cf403 when the
+     *  body is a Cloudflare challenge, else httpNNN. */
+    private fun outcomeOf(res: FetchRes): String =
+        if (res.code == 403 && res.text.contains("Just a moment")) {
+            "cf403"
+        } else {
+            "http${res.code}"
+        }
 
     // ---------------------------------------------------------------
     // Dig machinery (packed-JS unpacker etc.)
     // ---------------------------------------------------------------
-    private suspend fun fetchTextA(url: String, referer: String?): String? =
+    private suspend fun fetchTextA(url: String, referer: String?): FetchRes? =
         runCatching {
             val h = LinkedHashMap<String, String>()
             h["User-Agent"] = browserUA
             h["Accept"] = "text/html,application/xhtml+xml,*/*;q=0.8"
             if (!referer.isNullOrBlank()) h["Referer"] = asciiSafe(referer)
-            app.get(url, headers = h).text
+            val resp = app.get(url, headers = h)
+            FetchRes(resp.code, resp.text)
         }.getOrNull()
 
     private fun asciiSafe(url: String): String {
@@ -882,11 +974,16 @@ class MovizLandProvider : MainAPI() {
         return out
     }
 
+    /** Returns directs + outcome word for the DEBUG trail:
+     *  ok / empty / cf403 / httpNNN / fail. */
     private suspend fun digAllForDirects(
         url: String,
         referer: String?
-    ): List<String> {
-        val doc = fetchTextA(url, referer) ?: return emptyList()
+    ): Pair<List<String>, String> {
+        val res = fetchTextA(url, referer)
+            ?: return emptyList<String>() to "fail"
+        if (res.code != 200) return emptyList<String>() to outcomeOf(res)
+        val doc = res.text
         val out = LinkedHashSet<String>()
         out += extractAllDirects(doc)
         for (iframe in Regex("""<iframe[^>]+src\s*=\s*["']([^"']+)["']""")
@@ -906,7 +1003,7 @@ class MovizLandProvider : MainAPI() {
                 """window\.location(?:\.href)?\s*=\s*['"](https?://[^'"]+)['"]"""
             ).find(doc)?.groupValues?.get(1)
             if (!redir.isNullOrBlank()) {
-                val inner = fetchTextA(redir, url)
+                val inner = fetchTextA(redir, url)?.text
                 if (inner != null) {
                     out += extractAllDirects(inner)
                     if (out.isEmpty()) {
@@ -925,7 +1022,7 @@ class MovizLandProvider : MainAPI() {
                 (src.startsWith("http") || src.startsWith("//"))
             ) {
                 val abs = if (src.startsWith("//")) "https:$src" else src
-                val inner = fetchTextA(abs, url)
+                val inner = fetchTextA(abs, url)?.text
                 if (inner != null) {
                     out += extractAllDirects(inner)
                     if (out.isEmpty()) {
@@ -937,7 +1034,8 @@ class MovizLandProvider : MainAPI() {
                 }
             }
         }
-        return out.take(3)
+        val directs = out.take(3)
+        return directs to if (directs.isEmpty()) "empty" else "ok"
     }
 
     private suspend fun emitDirect(

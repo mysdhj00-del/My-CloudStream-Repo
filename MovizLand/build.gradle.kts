@@ -11,7 +11,15 @@
 // whose HTTPS empty-replies while HTTP serves 206. upbom directs now
 // rewritten to http://<final-host> (h param is base64 of that host)
 // with https fallback; DEBUG v7 carries per-host outcome trail.
-version = 7
+// v8 (2026-12-29, Mohamed's order): ALL site sections in the home
+// (138 rows from a live census: latest, Ramadan 2026->2021, menu
+// archives, categories, genres), ALL pages in sideways scroll
+// (per-section cursor + cross-page seen-set + fetch-ahead), ONE
+// poster per series everywhere. Home returns the Brestj way with
+// sequentialMainPage + per-section isolation (explicit
+// HomePageList/isHorizontalImages removed). load() learned series
+// hubs (/series/) and collections (/assemblies/).
+version = 8
 
 android {
     namespace = "com.movizland"

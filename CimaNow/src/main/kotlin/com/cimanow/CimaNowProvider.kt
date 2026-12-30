@@ -37,7 +37,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * CimaNow v1 (2026-12-31): cimanow.cc (سيما ناو), built to the
+ * CimaNow v2 (2026-12-31): cimanow.cc (سيما ناو), built to the
  * Brestj/MovizLand/HotCima/Elif standing spec after the third-party
  * cimanow addon crashed on the user's CloudStream 4.9.0+ with a
  * NoSuchMethodError on the Episode constructor. This build uses only
@@ -80,6 +80,16 @@ import org.jsoup.nodes.Element
  * solver failure, Throwable isolation, DIAG card on any empty first
  * page, diagnostic row, load() diagnostic page instead of throwing.
  * Home can never return nothing.
+ *
+ * v2 (2026-12-31): black screen on device. Proven arithmetic defect:
+ * Elif v2 per-section bounds were copied onto 141 sequential sections
+ * without rescaling (first row up to ~110 s with solve + fetch-ahead;
+ * challenged-network full home tens of minutes). v2 caps first paint:
+ * home page-1 plain-only 6 s, no solve on the first two rows, ONE
+ * deferred solve from the third row per 10 min, per-section elapsed
+ * budget, and a circuit breaker (5 consecutive network failures ->
+ * remaining rows instant DIAG) so a challenged/blackhole network
+ * still paints visible rows within seconds.
  */
 class CimaNowProvider : MainAPI() {
     override var mainUrl = "https://cimanow.cc"
@@ -110,6 +120,20 @@ class CimaNowProvider : MainAPI() {
         fun solveAttemptCount(): Int = solveAttempts
         fun hasPersistedCookie(): Boolean = persistedCookie() != null
         private const val SOLVE_COOLDOWN_MS = 60_000L
+        // v2 home first-paint budget (141 sequential sections).
+        private const val HOME_PLAIN_TIMEOUT_SEC = 6L
+        private const val HOME_SECTION_BUDGET_MS = 12_000L
+        private const val HOME_SOLVE_MIN_CALL = 3
+        private const val HOME_SOLVE_RETRY_MS = 600_000L
+        private const val HOME_CIRCUIT_FAILS = 5
+        private const val HOME_CIRCUIT_MS = 120_000L
+        @Volatile var homeCalls: Int = 0
+        @Volatile var homeLastCallMs: Long = 0L
+        @Volatile var homeFirstCallMs: Long = 0L
+        @Volatile var homeSolveMarkedMs: Long = 0L
+        @Volatile var homeConsecFail: Int = 0
+        @Volatile var homeCircuitUntilMs: Long = 0L
+        @Volatile var firstRowElapsedMs: Long = -1L
         private const val COOKIE_TTL_MS = 30 * 60 * 1000L
         private const val SOLVED_UA =
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
@@ -182,11 +206,11 @@ class CimaNowProvider : MainAPI() {
 
     private data class SiteFetch(val code: Int, val text: String, val via: String, val finalUrl: String = "")
 
-    private suspend fun fetchSite(url: String, allowSolve: Boolean): SiteFetch? {
+    private suspend fun fetchSite(url: String, allowSolve: Boolean, plainTimeoutSec: Long = 10L): SiteFetch? {
         val saved = persistedCookie()
         val headers = if (saved == null) browserHeaders else browserHeaders + ("Cookie" to saved)
         val plain = runCatching {
-            val r = app.get(url, headers = headers, timeout = 10)
+            val r = app.get(url, headers = headers, timeout = plainTimeoutSec)
             Triple(r.code, r.text, r.url)
         }.getOrNull()
         if (plain != null && plain.first == 200 && !isChallengeText(plain.second)) {
@@ -270,7 +294,7 @@ class CimaNowProvider : MainAPI() {
         for (y in 2026 downTo 2015) out += cat("برامج-تلفزيونية-$y") to "برامج تلفزيونية $y"
         out += cat("حفلات-2021") to "حفلات 2021"
         for (y in 2026 downTo 2010) out += "$mainUrl/release-year/$y/" to "إصدارات $y"
-        out += diagData to "تشخيص CimaNow v1"
+        out += diagData to "تشخيص CimaNow v2"
         return out
     }
 
@@ -416,9 +440,11 @@ class CimaNowProvider : MainAPI() {
         val contentSections = mainPage.filter { it.data != diagData }
         val recorded = contentSections.count { diagRecords.containsKey(it.data) }
         cards += diagCard(
-            "تشخيص CimaNow v1 | جلسة | records=$recorded/${contentSections.size} | " +
+            "تشخيص CimaNow v2 | جلسة | records=$recorded/${contentSections.size} | " +
                 "dev=${if (isTv) "TV" else "PH"} | cookie=${if (hasPersistedCookie()) "yes" else "no"} | " +
-                "cooldown=${cooldownRemainingSec()}s | solves=${solveAttemptCount()}",
+                "cooldown=${cooldownRemainingSec()}s | solves=${solveAttemptCount()} | " +
+                "firstRow=${if (firstRowElapsedMs < 0) "?" else "${firstRowElapsedMs / 1000}s"} | " +
+                "circuit=${if (System.currentTimeMillis() < homeCircuitUntilMs) "open" else "closed"}",
             -1
         )
         contentSections.forEachIndexed { index, section ->
@@ -439,9 +465,40 @@ class CimaNowProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (request.data == diagData) return diagnosticRow(request)
         val t0 = System.currentTimeMillis()
+        // v2 first-paint budget: first rows are plain-only so the home
+        // paints in seconds; one deferred solve from the third row.
+        var callIndex = 0
+        var circuitOpen = false
+        var allowHomeSolve = false
         val state = synchronized(sectionStates) {
+            if (page <= 1) {
+                if (t0 - homeLastCallMs > 60_000L) {
+                    homeCalls = 0; homeConsecFail = 0
+                    homeCircuitUntilMs = 0L; homeFirstCallMs = t0
+                    firstRowElapsedMs = -1L
+                }
+                homeLastCallMs = t0
+                homeCalls++
+                callIndex = homeCalls
+                circuitOpen = t0 < homeCircuitUntilMs
+                allowHomeSolve = !isTv && callIndex >= HOME_SOLVE_MIN_CALL &&
+                    t0 - homeSolveMarkedMs > HOME_SOLVE_RETRY_MS
+            }
             if (page <= 1) SectionState().also { sectionStates[request.data] = it }
             else sectionStates.getOrPut(request.data) { SectionState().apply { nextSitePage = page } }
+        }
+        if (circuitOpen) {
+            diagRecords[request.data] = DiagRecord(
+                request.name, -1, 0, 0, 0, "circuit-open", "circuit",
+                "", "5+ consecutive network failures; instant DIAG row",
+                System.currentTimeMillis() - t0
+            )
+            if (callIndex == 1) firstRowElapsedMs = System.currentTimeMillis() - t0
+            val diag = buildCard(
+                "تشخيص CimaNow v2 | ${request.name} | circuit-open | dev=${if (isTv) "TV" else "PH"}",
+                "$mainUrl/home/", null, null, false
+            )
+            return newHomePageResponse(request.name, listOf(diag), false)
         }
         val fresh = mutableListOf<SearchResponse>()
         var hasNext = false
@@ -453,9 +510,16 @@ class CimaNowProvider : MainAPI() {
         var parsedTotal = 0
         var errorText = ""
         try {
-            while (fresh.size < 10 && fetches < 4) {
+            val budgetMs = if (page <= 1) HOME_SECTION_BUDGET_MS else 25_000L
+            while (fresh.size < 10 && fetches < 4 &&
+                (fetches == 0 || System.currentTimeMillis() - t0 < budgetMs)
+            ) {
                 val sitePage = state.nextSitePage
-                val fetch = fetchSite(sectionUrl(request.data, sitePage), allowSolve = !isTv)
+                val fetch = fetchSite(
+                    sectionUrl(request.data, sitePage),
+                    allowSolve = if (page <= 1) allowHomeSolve else !isTv,
+                    plainTimeoutSec = if (page <= 1) HOME_PLAIN_TIMEOUT_SEC else 10L
+                )
                 fetches++
                 state.nextSitePage = sitePage + 1
                 if (fetch == null) break
@@ -498,10 +562,21 @@ class CimaNowProvider : MainAPI() {
                 stateWord, lastVia, lastTitle, errorText,
                 System.currentTimeMillis() - t0
             )
+            if (callIndex == 1) firstRowElapsedMs = System.currentTimeMillis() - t0
+            if (allowHomeSolve && (lastVia == "solved" || lastVia.startsWith("challenged"))) {
+                homeSolveMarkedMs = System.currentTimeMillis()
+            }
+            // Circuit breaker counts network failures only; a 200
+            // zero-cards section (legit empty shelf) never trips it.
+            if (stateWord == "content" || stateWord == "zero-cards") {
+                homeConsecFail = 0
+            } else if (++homeConsecFail >= HOME_CIRCUIT_FAILS) {
+                homeCircuitUntilMs = System.currentTimeMillis() + HOME_CIRCUIT_MS
+            }
         }
         if (fresh.isEmpty() && page <= 1) {
             val diag = buildCard(
-                "تشخيص CimaNow v1 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص CimaNow v2 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
                 "$mainUrl/home/", null, null, false
             )
             return newHomePageResponse(request.name, listOf(diag), false)
@@ -569,7 +644,7 @@ class CimaNowProvider : MainAPI() {
             val contentSections = mainPage.filter { it.data != diagData }
             val plotText = if (index < 0) {
                 val recorded = contentSections.count { diagRecords.containsKey(it.data) }
-                "تشخيص CimaNow v1 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
+                "تشخيص CimaNow v2 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\ncookie=${if (hasPersistedCookie()) "yes" else "no"}\n" +
                     "cooldown=${cooldownRemainingSec()}s\nsolves=${solveAttemptCount()}\n" +
                     "mainUrl=$mainUrl"
@@ -579,18 +654,18 @@ class CimaNowProvider : MainAPI() {
                 if (section == null || rec == null) {
                     "pending | no fetch recorded | ${section?.name ?: "?"}"
                 } else {
-                    "تشخيص CimaNow v1 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
+                    "تشخيص CimaNow v2 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
                         "parsed=${rec.parsed}\nfresh=${rec.fresh}\nstate=${rec.state}\n" +
                         "via=${rec.via}\ntitle=${rec.title}\nerror=${rec.error}\n" +
                         "elapsed=${rec.elapsedMs}ms\nurl=${section.data}"
                 }
             }
-            return diagLoadPage(url, "تشخيص CimaNow v1", plotText)
+            return diagLoadPage(url, "تشخيص CimaNow v2", plotText)
         }
         val fetch = fetchSite(url, allowSolve = true)
         if (fetch == null || fetch.code != 200 || isChallengeText(fetch.text)) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v1 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v2 | تعذر فتح التفاصيل",
                 "code=${fetch?.code ?: -1}\nvia=${fetch?.via ?: "null"}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
@@ -605,7 +680,7 @@ class CimaNowProvider : MainAPI() {
             title.contains("عندما يكون للمشاهدة")
         ) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v1 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v2 | تعذر فتح التفاصيل",
                 "no title (landing fallback?)\ndev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
         }
@@ -1451,8 +1526,8 @@ class CimaNowProvider : MainAPI() {
     ) {
         callback(
             newExtractorLink(
-                source = "DEBUG CimaNow v1 | $info",
-                name = "DEBUG CimaNow v1 | $info",
+                source = "DEBUG CimaNow v2 | $info",
+                name = "DEBUG CimaNow v2 | $info",
                 url = "https://127.0.0.1/cimanow-debug.m3u8",
                 type = ExtractorLinkType.M3U8
             ) {

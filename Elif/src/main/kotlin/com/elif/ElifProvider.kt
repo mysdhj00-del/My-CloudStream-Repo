@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.Episode
-import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
@@ -59,6 +58,23 @@ import org.jsoup.nodes.Element
  * dig-first playback, relay last, unroutable DEBUG with h= trail,
  * and Trailer v4. No Ramadan-by-year section exists on the site;
  * Ramadan titles live inside مسلسلات عربية.
+ *
+ * v2 (2026-12-30): on-device v1 opened to a black screen /
+ * nothing («لايفتح شاشة سواء لاشي اطلاق»). Delivery verified
+ * clean; defect proven in code: the home path could stack
+ * unbounded Cloudflare solve burns — plain 25 s + TWO solver
+ * candidates at timeout 120 each, and the 60 s cooldown was set
+ * only when the solver returned a challenge page, never on
+ * solver exception/timeout, so all 10 sequential sections could
+ * repeat the burn and the first row alone exceeded host
+ * patience. Fix: plain timeout 10 s, ONE bounded solve attempt
+ * per call (candidates rotate across cooldown windows, solver
+ * timeout 70), cooldown on ANY solver failure, getMainPage
+ * catches Throwable, DIAG card on any empty first page, a last
+ * «تشخيص Elif v2» diagnostic row (per-section HTTP/bytes/cards/
+ * state + session card with device class), and load() returns
+ * a visible diagnostic page instead of throwing. Home can now
+ * never return nothing: cards, empty row, or DIAG card, bounded.
  */
 class ElifProvider : MainAPI() {
     override var mainUrl = "https://w.elif.news"
@@ -75,6 +91,21 @@ class ElifProvider : MainAPI() {
         private val killerLock = Any()
         @Volatile private var killer: CloudflareKiller? = null
         @Volatile private var solveBlockedUntilMs: Long = 0L
+        @Volatile private var solveAttempts: Int = 0
+
+        /** Per-section home diagnostic record (Brestj v19 pattern);
+         *  companion-held so it survives provider recreation. */
+        class DiagRecord(
+            val name: String, val code: Int, val bytes: Int,
+            val parsed: Int, val fresh: Int, val state: String,
+            val via: String, val title: String, val error: String,
+            val elapsedMs: Long
+        )
+        val diagRecords = java.util.concurrent.ConcurrentHashMap<String, DiagRecord>()
+        fun cooldownRemainingSec(): Long =
+            maxOf(0L, (solveBlockedUntilMs - System.currentTimeMillis()) / 1000)
+        fun solveAttemptCount(): Int = solveAttempts
+        fun hasPersistedCookie(): Boolean = persistedCookie() != null
         private const val SOLVE_COOLDOWN_MS = 60_000L
         private const val COOKIE_TTL_MS = 30 * 60 * 1000L
         private const val SOLVED_UA =
@@ -150,7 +181,7 @@ class ElifProvider : MainAPI() {
         val saved = persistedCookie()
         val headers = if (saved == null) browserHeaders else browserHeaders + ("Cookie" to saved)
         val plain = runCatching {
-            val r = app.get(url, headers = headers, timeout = 25)
+            val r = app.get(url, headers = headers, timeout = 10)
             r.code to r.text
         }.getOrNull()
         if (plain != null && plain.first == 200 && !isChallengeText(plain.second)) {
@@ -165,23 +196,32 @@ class ElifProvider : MainAPI() {
         if (System.currentTimeMillis() < solveBlockedUntilMs) {
             return plain?.let { SiteFetch(it.first, it.second, "challenged-cool") }
         }
-        val candidates = listOf(
-            alternativeUrl + url.removePrefix(mainUrl),
-            url
-        ).distinct()
-        for ((index, candidate) in candidates.withIndex()) {
-            val solved = runCatching {
-                val r = app.get(candidate, headers = browserHeaders, interceptor = currentKiller(), timeout = 120)
-                r.code to r.text
-            }.getOrNull() ?: continue
-            if (solved.first == 200 && !isChallengeText(solved.second)) {
-                persistSolvedClearance()
-                return SiteFetch(solved.first, solved.second, if (index == 0) "solved-alt" else "solved")
-            }
-            if (isChallengePage(solved.first, solved.second)) noteSolveFailed()
+        // ONE bounded solve attempt per call; candidates rotate
+        // across cooldown windows (n first: the shipped addon's
+        // domain). ANY failure — exception, timeout, challenge
+        // page, non-200 — starts the cooldown, so sequential home
+        // sections can never stack solve burns (v1 black screen).
+        val attempt = synchronized(killerLock) { solveAttempts++ }
+        val altCandidate = if (url.startsWith(mainUrl)) {
+            alternativeUrl + url.removePrefix(mainUrl)
+        } else url
+        val candidate = if (attempt % 2 == 0) altCandidate else url
+        val solved = runCatching {
+            val r = app.get(candidate, headers = browserHeaders, interceptor = currentKiller(), timeout = 70)
+            r.code to r.text
+        }.getOrNull()
+        if (solved != null && solved.first == 200 && !isChallengeText(solved.second)) {
+            persistSolvedClearance()
+            return SiteFetch(
+                solved.first, solved.second,
+                if (candidate.startsWith(alternativeUrl)) "solved-alt" else "solved"
+            )
         }
+        noteSolveFailed()
         return plain?.let { SiteFetch(it.first, it.second, "challenged") }
     }
+
+    private val diagData = "$mainUrl/home8#elif-diag"
 
     override val mainPage = mainPageOf(
         "$mainUrl/newvideos.php" to "اخر الحلقات",
@@ -193,7 +233,8 @@ class ElifProvider : MainAPI() {
         "$mainUrl/category.php?cat=ajnabiat-mutarjima" to "مسلسلات اجنبية مترجمة",
         "$mainUrl/category.php?cat=indian-serie" to "مسلسلات هندية",
         "$mainUrl/category.php?cat=anime-series" to "مسلسلات انمي",
-        "$mainUrl/category.php?cat=tv-progs" to "برامج ومنوعات تلفزيونية"
+        "$mainUrl/category.php?cat=tv-progs" to "برامج ومنوعات تلفزيونية",
+        diagData to "تشخيص Elif v2"
     )
 
     private fun cleanTitle(raw: String): String = raw.trim()
@@ -286,7 +327,45 @@ class ElifProvider : MainAPI() {
         return data + if (data.contains("?")) "&page=$sitePage" else "?page=$sitePage"
     }
 
+    private fun pageTitleOf(text: String): String =
+        Regex("""<title>([^<]{0,120})</title>""", RegexOption.IGNORE_CASE)
+            .find(text.take(4000))?.groupValues?.get(1)?.trim().orEmpty()
+
+    private fun diagCard(title: String, index: Int): SearchResponse =
+        newMovieSearchResponse(title, "https://127.0.0.1/elif-diag/$index", TvType.Movie) {
+            posterUrl = null
+        }
+
+    /** Last home row: fetches nothing, renders the per-section
+     *  records so one screenshot names the on-device failure. */
+    private fun diagnosticRow(request: MainPageRequest): HomePageResponse {
+        val cards = mutableListOf<SearchResponse>()
+        val contentSections = mainPage.filter { it.data != diagData }
+        val recorded = contentSections.count { diagRecords.containsKey(it.data) }
+        cards += diagCard(
+            "تشخيص Elif v2 | جلسة | records=$recorded/${contentSections.size} | " +
+                "dev=${if (isTv) "TV" else "PH"} | cookie=${if (hasPersistedCookie()) "yes" else "no"} | " +
+                "cooldown=${cooldownRemainingSec()}s | solves=${solveAttemptCount()}",
+            -1
+        )
+        contentSections.forEachIndexed { index, section ->
+            val rec = diagRecords[section.data]
+            cards += if (rec == null) {
+                diagCard("pending | no fetch recorded | ${section.name}", index)
+            } else {
+                diagCard(
+                    "${rec.code} | ${rec.bytes / 1024}KB | ${rec.fresh} fresh/${rec.parsed} parsed | " +
+                        "${rec.state} | via=${rec.via} | ${rec.elapsedMs / 1000}s | ${rec.name}",
+                    index
+                )
+            }
+        }
+        return newHomePageResponse(request.name, cards, false)
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        if (request.data == diagData) return diagnosticRow(request)
+        val t0 = System.currentTimeMillis()
         val state = synchronized(sectionStates) {
             if (page <= 1) SectionState().also { sectionStates[request.data] = it }
             else sectionStates.getOrPut(request.data) { SectionState().apply { nextSitePage = page } }
@@ -296,6 +375,10 @@ class ElifProvider : MainAPI() {
         var fetches = 0
         var lastVia = "none"
         var lastCode = -1
+        var lastBytes = 0
+        var lastTitle = ""
+        var parsedTotal = 0
+        var errorText = ""
         try {
             while (fresh.size < 10 && fetches < 4) {
                 val sitePage = state.nextSitePage
@@ -304,9 +387,12 @@ class ElifProvider : MainAPI() {
                 state.nextSitePage = sitePage + 1
                 if (fetch == null) break
                 lastVia = fetch.via; lastCode = fetch.code
+                lastBytes = fetch.text.toByteArray(Charsets.UTF_8).size
+                lastTitle = pageTitleOf(fetch.text)
                 if (fetch.code != 200 || isChallengeText(fetch.text)) break
                 val doc = Jsoup.parse(fetch.text, request.data)
                 val cards = parseCards(doc)
+                parsedTotal += cards.size
                 var freshHere = 0
                 for (card in cards) {
                     val core = seriesCore(card.name) ?: card.name
@@ -322,13 +408,30 @@ class ElifProvider : MainAPI() {
                     doc.select("a[href*=page=$next]").isNotEmpty()
                 if (!hasNext) break
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             if (e.javaClass.name.endsWith("CancellationException")) throw e
             hasNext = false
+            errorText = e.javaClass.simpleName + ": " + (e.message ?: "")
         }
-        if (fresh.isEmpty() && page <= 1 && (lastCode != 200 || lastVia.startsWith("challenged"))) {
+        if (page <= 1) {
+            val stateWord = when {
+                errorText.isNotBlank() -> "exception"
+                lastCode == -1 -> "no-response"
+                lastCode == 200 && lastTitle.contains("Just a moment") -> "CF-challenge"
+                lastVia.startsWith("challenged") -> "CF-challenge"
+                lastCode != 200 -> "http-error"
+                parsedTotal == 0 -> "zero-cards"
+                else -> "content"
+            }
+            diagRecords[request.data] = DiagRecord(
+                request.name, lastCode, lastBytes, parsedTotal, fresh.size,
+                stateWord, lastVia, lastTitle, errorText,
+                System.currentTimeMillis() - t0
+            )
+        }
+        if (fresh.isEmpty() && page <= 1) {
             val diag = buildCard(
-                "تشخيص Elif v1 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص Elif v2 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
                 "$mainUrl/home8", null
             )
             return newHomePageResponse(request.name, listOf(diag), false)
@@ -383,11 +486,43 @@ class ElifProvider : MainAPI() {
     private var cachedDetailUrl: String? = null
     private var cachedDetailText: String? = null
 
+    private suspend fun diagLoadPage(url: String, title: String, plotText: String): LoadResponse =
+        newMovieLoadResponse(title, url, TvType.Movie, url) {
+            posterUrl = null; plot = plotText
+        }
+
     override suspend fun load(url: String): LoadResponse {
+        // Diagnostic-row cards: tap opens the full record as text.
+        if (url.startsWith("https://127.0.0.1/elif-diag/")) {
+            val index = url.removePrefix("https://127.0.0.1/elif-diag/")
+                .toIntOrNull() ?: -1
+            val contentSections = mainPage.filter { it.data != diagData }
+            val plotText = if (index < 0) {
+                val recorded = contentSections.count { diagRecords.containsKey(it.data) }
+                "تشخيص Elif v2 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
+                    "dev=${if (isTv) "TV" else "PH"}\ncookie=${if (hasPersistedCookie()) "yes" else "no"}\n" +
+                    "cooldown=${cooldownRemainingSec()}s\nsolves=${solveAttemptCount()}\n" +
+                    "mainUrl=$mainUrl"
+            } else {
+                val section = contentSections.getOrNull(index)
+                val rec = section?.let { diagRecords[it.data] }
+                if (section == null || rec == null) {
+                    "pending | no fetch recorded | ${section?.name ?: "?"}"
+                } else {
+                    "تشخيص Elif v2 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
+                        "parsed=${rec.parsed}\nfresh=${rec.fresh}\nstate=${rec.state}\n" +
+                        "via=${rec.via}\ntitle=${rec.title}\nerror=${rec.error}\n" +
+                        "elapsed=${rec.elapsedMs}ms\nurl=${section.data}"
+                }
+            }
+            return diagLoadPage(url, "تشخيص Elif v2", plotText)
+        }
         val fetch = fetchSite(url, allowSolve = true)
         if (fetch == null || fetch.code != 200 || isChallengeText(fetch.text)) {
-            throw ErrorLoadingException(
-                "Elif v1 detail failed code=${fetch?.code ?: -1} via=${fetch?.via ?: "null"}"
+            return diagLoadPage(
+                url, "تشخيص Elif v2 | تعذر فتح التفاصيل",
+                "code=${fetch?.code ?: -1}\nvia=${fetch?.via ?: "null"}\n" +
+                    "dev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
         }
         cachedDetailUrl = url; cachedDetailText = fetch.text
@@ -397,7 +532,10 @@ class ElifProvider : MainAPI() {
             ?: doc.title()
         val title = cleanTitle(rawTitle)
         if (title.isBlank() || title.contains("Just a moment")) {
-            throw ErrorLoadingException("Elif v1 no title")
+            return diagLoadPage(
+                url, "تشخيص Elif v2 | تعذر فتح التفاصيل",
+                "no title\ndev=${if (isTv) "TV" else "PH"}\nurl=$url"
+            )
         }
         val poster = fixUrlNull(doc.selectFirst("meta[property=\"og:image\"]")?.attr("content"))
             ?: fixUrlNull(doc.select("img[src*=\"/uploads/thumbs/\"]").firstOrNull()?.attr("src"))
@@ -680,7 +818,7 @@ class ElifProvider : MainAPI() {
         val fetch = if (text == null) fetchSite(pageUrl, allowSolve = true) else null
         val html = text ?: fetch?.text
         if (html == null || (fetch != null && (fetch.code != 200 || isChallengeText(fetch.text)))) {
-            emitDebug(listOf("Elif v1", "watch-fail", "code=${fetch?.code ?: -1}", "via=${fetch?.via ?: "cache"}"), callback)
+            emitDebug(listOf("Elif v2", "watch-fail", "code=${fetch?.code ?: -1}", "via=${fetch?.via ?: "cache"}"), callback)
             return true
         }
         val doc = Jsoup.parse(html, pageUrl)
@@ -782,7 +920,7 @@ class ElifProvider : MainAPI() {
         val secs = (System.currentTimeMillis() - t0) / 1000
         emitDebug(
             listOf(
-                "Elif v1", "srv=${embeds.size}", "xtgo=$xtgoState",
+                "Elif v2", "srv=${embeds.size}", "xtgo=$xtgoState",
                 "ext=$extCount", "dig=$digCount", "relay=$relayCount",
                 "skip=$skipped", "t=${secs}s", "h=" + trailText(trail)
             ),

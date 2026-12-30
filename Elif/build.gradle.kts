@@ -20,3 +20,4 @@ cloudstream {
 }
 
 // CI retrigger after transient JitPack resolution failure (run 52658959171).
+// JitPack metadata verified live again; retrigger.

@@ -27,7 +27,15 @@
 // key everywhere (hub URL preferred), extraction accepts spaceless /
 // compact / ordinal shapes, sibling hubs from raw anchors, series
 // load never mislabels as Movie.
-version = 3
+// v4 (2026-12-31): episode collection incomplete on device (الكبير
+// اوي showed season 8 eps 14-30 only, other seasons missing). The
+// site search pager uses &page=N; the merge requested &paged=N,
+// which returns the landing fallback with zero cards, so collection
+// silently ended after search page 1 (18 cards). v4 uses &page=N in
+// merge + search, bound 16 pages under a 75 s deadline, solve only
+// on merge page 1, landing fallback ends merge, plot names collected
+// episode count + seasons.
+version = 4
 
 android {
     namespace = "com.cimanow"

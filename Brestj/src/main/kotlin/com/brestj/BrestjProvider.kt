@@ -135,6 +135,24 @@ import org.jsoup.nodes.Element
  * extracts the play id from /episode/<id>/ (mixed-case ids too).
  * Grouping/merge/dedup machinery is untouched.
  *
+ * v19 (2026-12-30, DIAGNOSTIC ONLY, Mohamed: updated to v18, catalog
+ * still empty — «نعم حدثه نفس الوضع»): delivery of v18 re-verified
+ * clean (plugins.json v18, 39,554 B, sha256 == fileHash, manifest
+ * 18) and brsteej.space re-probed unchanged from the sandbox (200,
+ * /episode/ + /series/ anchors present, 0 challenge markers), so
+ * the on-device cause is undecided (not actually on v18 / his
+ * network challenged on the new domain while home fetches stay
+ * plain / domain unreachable on his carrier / TV vs phone). v19
+ * encodes NO fix: sections, plain home fetches, selectors,
+ * grouping/merge and loadLinks are identical to v18. It only
+ * records each section's first-page fetch (HTTP code, bytes, page
+ * title, parsed/fresh card counts, state content / zero-cards /
+ * CF-challenge / http-error / exception / parse-error, exception
+ * class) and shows them in a last home row, «تشخيص Brestj v19»,
+ * so his screenshot names the failure and proves the installed
+ * version. Diagnostic cards open a text page and point at
+ * 127.0.0.1 — never a playable link.
+ *
  * Built against the live structure verified on 2026-10-15, re-verified
  * 2026-11-12 after the move. Brestj runs the same PHP template family
  * as MyCima (watch1.php?vid={id} for movies AND episodes; an episode
@@ -215,6 +233,10 @@ class BrestjProvider : MainAPI() {
         val challenged = plain == null || plain.code == 403 || plain.code == 503 ||
             plain.document.title().contains("Just a moment")
         if (!challenged) return plain
+        // v19 diagnostic: note the detail/play killer fallback was
+        // used (session card). Setting this flag never instantiates
+        // the killer by itself.
+        detailPlayKillerUsed = true
         val solved = runCatching {
             app.get(url, headers = browserHeaders, referer = referer, interceptor = cloudflareKiller)
         }.getOrNull()
@@ -248,6 +270,9 @@ class BrestjProvider : MainAPI() {
         "$mainUrl/cat03.php?cat=rm42-2022&type=series" to "مسلسلات رمضان 2022",
         "$mainUrl/cat03.php?cat=rmdan31-2021&type=series" to "مسلسلات رمضان 2021",
         "$mainUrl/cat03.php?cat=wait" to "حلقات التجهيز",
+        // v19 diagnostic row (last): names each section's first-page
+        // fetch outcome on-device. Removed once the catalog shows.
+        DIAG_DATA to "تشخيص Brestj v19",
     )
 
     // Per-section set of card URLs already emitted, so sideways scrolling
@@ -260,6 +285,105 @@ class BrestjProvider : MainAPI() {
     // page may carry the same series under a different episode URL, so
     // the URL set alone cannot stop series repeats.
     private val seenSeriesBySection = HashMap<String, HashSet<String>>()
+
+    // ---------- v19 diagnostic row ----------
+    // Records each content section's first-page plain fetch so the
+    // last home row can name the on-device failure (challenge vs
+    // http-error vs exception vs 200-zero-cards vs 200-with-cards).
+    // State lives in the companion: the host may recreate the
+    // provider between home calls. Recording only — content
+    // behaviour is identical to v18.
+
+    private class DiagRecord(
+        val sectionName: String,
+        val url: String,
+        val code: Int?,
+        val bytes: Int,
+        val pageTitle: String,
+        val parsed: Int,
+        val fresh: Int,
+        val state: String,
+        val error: String?
+    ) {
+        fun shortLine(): String = if (state == "exception" || state == "parse-error") {
+            "ERR ${error?.substringBefore(':') ?: state} | 0B | 0 cards | $state | $sectionName"
+        } else {
+            "${code ?: "ERR"} | ${bytes / 1024}KB | $parsed cards | $state | $sectionName"
+        }
+
+        fun fullLine(): String = buildString {
+            append("Brestj v19 diagnostic\n")
+            append("section: ").append(sectionName).append('\n')
+            append("state: ").append(state).append('\n')
+            append("http: ").append(code?.toString() ?: "none").append('\n')
+            append("bytes: ").append(bytes).append('\n')
+            append("parsed cards: ").append(parsed).append('\n')
+            append("fresh cards: ").append(fresh).append('\n')
+            append("page title: ").append(pageTitle).append('\n')
+            append("url: ").append(url).append('\n')
+            if (error != null) append("error: ").append(error).append('\n')
+            append("home fetch: plain (no killer on home)")
+        }
+    }
+
+    companion object {
+        private const val DIAG_DATA = "brestj-diag://v19"
+        private const val DIAG_URL_PREFIX = "https://127.0.0.1/brestj-diag?d="
+        private val diagRecords =
+            java.util.concurrent.ConcurrentHashMap<String, DiagRecord>()
+        @Volatile
+        private var detailPlayKillerUsed = false
+    }
+
+    private fun diagCard(short: String, full: String): SearchResponse {
+        val encoded = java.net.URLEncoder.encode(full, "UTF-8")
+        return newMovieSearchResponse(short, DIAG_URL_PREFIX + encoded, TvType.Movie) {}
+    }
+
+    /** Builds the diagnostic row: session card, one card per content
+     * section (pending when its first page was never recorded). */
+    private fun buildDiagCards(): List<SearchResponse> {
+        val sections = mainPage.filter { it.data != DIAG_DATA }
+        // Sections may load in parallel; wait (bounded) for their
+        // first-page records before snapshotting. The diagnostic row
+        // fetches nothing itself.
+        val deadline = System.currentTimeMillis() + 30_000
+        while (diagRecords.size < sections.size &&
+            System.currentTimeMillis() < deadline
+        ) {
+            Thread.sleep(250)
+        }
+        val cards = ArrayList<SearchResponse>()
+        val sessionFull = buildString {
+            append("Brestj v19 diagnostic session\n")
+            append("records collected: ").append(diagRecords.size)
+                .append('/').append(sections.size).append('\n')
+            append("home fetch: plain (no killer on home)\n")
+            append("detail/play killer fallback used: ")
+                .append(if (detailPlayKillerUsed) "yes" else "no").append('\n')
+            append("mainUrl: ").append(mainUrl)
+        }
+        cards += diagCard(
+            "session | records=${diagRecords.size}/${sections.size} | " +
+                "home=plain | killer=${if (detailPlayKillerUsed) "used" else "unused"} | v19",
+            sessionFull
+        )
+        for (section in sections) {
+            val record = diagRecords[section.data]
+            if (record == null) {
+                cards += diagCard(
+                    "pending | no fetch recorded | ${section.name}",
+                    "Brestj v19 diagnostic\nsection: ${section.name}\n" +
+                        "state: pending\nurl: ${section.data}\n" +
+                        "No first-page fetch was recorded for this " +
+                        "section before the diagnostic row rendered."
+                )
+            } else {
+                cards += diagCard(record.shortLine(), record.fullLine())
+            }
+        }
+        return cards
+    }
 
     // ---------- helpers ----------
 
@@ -455,15 +579,58 @@ class BrestjProvider : MainAPI() {
     // ---------- API ----------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        // v19 diagnostic row: fetches nothing itself, only reports
+        // the content sections' recorded first-page fetches.
+        if (request.data == DIAG_DATA) {
+            return newHomePageResponse(request.name, buildDiagCards(), hasNext = false)
+        }
         val url = if (page <= 1) request.data
         else request.data + (if (request.data.contains("?")) "&page=$page" else "?page=$page")
         // Plain fetch (no killer on home, so a solve can never hang
         // it). A thrown fetch/parse returns an empty section instead
         // of taking the whole home down with it (kept from v14).
-        val items = try {
-            app.get(url, headers = browserHeaders).document.parseCards()
+        // v19: the first-page outcome is recorded for the diagnostic
+        // row; what is returned is unchanged from v18.
+        val recordFirstPage = page <= 1
+        val res = try {
+            app.get(url, headers = browserHeaders)
         } catch (e: Exception) {
             if (e.javaClass.name.endsWith("CancellationException")) throw e
+            if (recordFirstPage) {
+                diagRecords[request.data] = DiagRecord(
+                    sectionName = request.name,
+                    url = url,
+                    code = null,
+                    bytes = 0,
+                    pageTitle = "",
+                    parsed = 0,
+                    fresh = 0,
+                    state = "exception",
+                    error = "${e.javaClass.simpleName}: ${e.message?.take(160) ?: ""}"
+                )
+            }
+            return newHomePageResponse(request.name, emptyList(), hasNext = false)
+        }
+        val document = res.document
+        val items = try {
+            document.parseCards()
+        } catch (e: Exception) {
+            if (e.javaClass.name.endsWith("CancellationException")) throw e
+            if (recordFirstPage) {
+                diagRecords[request.data] = DiagRecord(
+                    sectionName = request.name,
+                    url = url,
+                    code = res.code,
+                    bytes = runCatching {
+                        res.text.toByteArray(Charsets.UTF_8).size
+                    }.getOrDefault(0),
+                    pageTitle = document.title().take(80),
+                    parsed = 0,
+                    fresh = 0,
+                    state = "parse-error",
+                    error = "${e.javaClass.simpleName}: ${e.message?.take(160) ?: ""}"
+                )
+            }
             return newHomePageResponse(request.name, emptyList(), hasNext = false)
         }
         val seen = seenBySection.getOrPut(request.data) { HashSet() }
@@ -481,6 +648,30 @@ class BrestjProvider : MainAPI() {
                 !seenSeries.add(item.name)
             ) return@filter false
             true
+        }
+        if (recordFirstPage) {
+            val text = runCatching { res.text }.getOrDefault("")
+            val pageTitle = document.title()
+            val challenged = res.code == 403 || res.code == 503 ||
+                pageTitle.contains("Just a moment") ||
+                text.contains("challenges.cloudflare.com") ||
+                text.contains("cf-challenge")
+            diagRecords[request.data] = DiagRecord(
+                sectionName = request.name,
+                url = url,
+                code = res.code,
+                bytes = text.toByteArray(Charsets.UTF_8).size,
+                pageTitle = pageTitle.take(80),
+                parsed = items.size,
+                fresh = fresh.size,
+                state = when {
+                    challenged -> "CF-challenge"
+                    res.code != 200 -> "http-error"
+                    items.isEmpty() -> "zero-cards"
+                    else -> "content"
+                },
+                error = null
+            )
         }
         return newHomePageResponse(request.name, fresh, hasNext = fresh.isNotEmpty())
     }
@@ -653,6 +844,21 @@ class BrestjProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
+        // v19 diagnostic card: the full record line rides in the
+        // (unroutable) card URL; show it as a text page, fetch
+        // nothing.
+        if (url.startsWith(DIAG_URL_PREFIX)) {
+            val full = runCatching {
+                java.net.URLDecoder.decode(
+                    url.removePrefix(DIAG_URL_PREFIX), "UTF-8"
+                )
+            }.getOrDefault("Brestj v19 diagnostic")
+            return newMovieLoadResponse(
+                "تشخيص Brestj v19", url, TvType.Movie, url
+            ) {
+                this.plot = full
+            }
+        }
         val document = fetchPage(url)?.document
             ?: throw ErrorLoadingException("No page")
         val isHub = url.contains("/series/") || url.contains("series2.php")
@@ -1130,7 +1336,7 @@ class BrestjProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     name,
-                    "DEBUG Brestj v18 | " + diag.joinToString(" | "),
+                    "DEBUG Brestj v19 | " + diag.joinToString(" | "),
                     "https://127.0.0.1/brestj-debug.m3u8",
                     ExtractorLinkType.M3U8
                 ) {

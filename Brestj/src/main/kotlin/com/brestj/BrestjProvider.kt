@@ -32,7 +32,8 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * Brestj (brstejj.hair — the site moved from prstej.lat, template
+ * Brestj (brsteej.space — the site moved prstej.lat -> brstejj.hair
+ * -> brsteej.space, template
  * "prestige-theme-v14") provider for CloudStream 3.
  *
  * v13 (2026-12-21, Mohamed: no catalog): prstej.lat now redirects to
@@ -117,6 +118,23 @@ import org.jsoup.nodes.Element
  * + S9 13 + VIP 4); اشرف تك 7, VIP hub 71, هدائي 20, الخليفة
  * page 140 unchanged.
  *
+ * v18 (2026-12-30, Mohamed: catalog empty again): brstejj.hair
+ * now 302-redirects to brsteej.space (paths preserved, ids
+ * unchanged — Siccin 9 a1e31cd95, اشرف تك مدبلج fd6281b75, Top
+ * Chef hub d313634ab all resolve) and detail URLs were renamed
+ * again: watch1.php?vid=<id> -> /episode/<id>/ and
+ * series2.php?id=<id> -> /series/<id>/, so the v17 selectors
+ * found zero cards (same failure mode as v13, one rename later).
+ * Sections (cat03 slugs, new-videos.php, &type=series hub lists,
+ * search.php?keywords=, play.php?vid= server list) are unchanged
+ * on the new domain; card/hub/episode markup is identical apart
+ * from the href shapes. v18 points mainUrl at brsteej.space,
+ * selects the new shapes (old shapes still tolerated in parsers
+ * and normalized to new-domain URLs on emission, since the site
+ * renames often and stored card URLs may predate the move), and
+ * extracts the play id from /episode/<id>/ (mixed-case ids too).
+ * Grouping/merge/dedup machinery is untouched.
+ *
  * Built against the live structure verified on 2026-10-15, re-verified
  * 2026-11-12 after the move. Brestj runs the same PHP template family
  * as MyCima (watch1.php?vid={id} for movies AND episodes; an episode
@@ -145,7 +163,7 @@ import org.jsoup.nodes.Element
  * - Every request carries an Android-Chrome header set.
  */
 class BrestjProvider : MainAPI() {
-    override var mainUrl = "https://brstejj.hair"
+    override var mainUrl = "https://brsteej.space"
     override var name = "Brestj"
     override var lang = "ar"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
@@ -162,11 +180,30 @@ class BrestjProvider : MainAPI() {
         "Upgrade-Insecure-Requests" to "1"
     )
 
-    // v13: watch1/play pages intermittently answer a Cloudflare
+    // v13: detail/play pages intermittently answer a Cloudflare
     // challenge to non-browser clients (listings/search/hubs pass).
     // Plain fetch first; the killer is only a fallback on a real
     // challenge response, never on home sections.
     private val cloudflareKiller by lazy { CloudflareKiller() }
+
+    /**
+     * v18: emitted URLs are always new-domain /episode/ + /series/
+     * shapes. Old-shape hrefs (watch1.php?vid=, series2.php?id= on
+     * brstejj.hair) are still tolerated when parsing — the site
+     * renames often and stored card URLs may predate the move —
+     * and rewritten here.
+     */
+    private fun normalizeUrl(href: String): String {
+        var u = fixUrl(href)
+        Regex("""watch1\.php\?vid=([A-Za-z0-9]+)""").find(u)?.let {
+            u = "$mainUrl/episode/${it.groupValues[1]}/"
+        }
+        Regex("""series2\.php\?id=([A-Za-z0-9]+)""").find(u)?.let {
+            u = "$mainUrl/series/${it.groupValues[1]}/"
+        }
+        return u.replace("https://brstejj.hair", mainUrl)
+            .replace("http://brstejj.hair", mainUrl)
+    }
 
     private suspend fun fetchPage(
         url: String,
@@ -256,7 +293,7 @@ class BrestjProvider : MainAPI() {
     }
 
     /**
-     * Merges one card's anchors (all sharing one watch1.php URL) into a
+     * Merges one card's anchors (all sharing one /episode/ URL) into a
      * single SearchResponse. The new template splits each card across a
      * photo anchor (img, duration text, aria-label), a title anchor
      * (clean text, no img) and a detail anchor ("للمشاهدة ←").
@@ -303,7 +340,7 @@ class BrestjProvider : MainAPI() {
     /** Builds the typed card for a title, shared by toCard and the
      * series-grouping step (which retitles a card to its series core). */
     private fun buildCard(title: String, href: String, poster: String?, year: Int?): SearchResponse {
-        val isSeries = href.contains("series2.php") || title.contains("مسلسل") ||
+        val isSeries = href.contains("/series/") || title.contains("مسلسل") ||
             title.contains("الحلقة") || title.contains("الموسم")
         return when {
             isAnimeTitle(title) ->
@@ -346,19 +383,23 @@ class BrestjProvider : MainAPI() {
         // widget above the real list — when the real list (#pm-grid)
         // exists, read ONLY inside it.
         val scope: Element = selectFirst("#pm-grid") ?: this
-        // Group every watch1.php anchor by its URL, then merge each group
+        // Group every episode anchor by its URL, then merge each group
         // into one card (poster + title may live on different anchors).
+        // v18: /episode/<id>/ is the current shape; the old
+        // watch1.php?vid= shape is tolerated and normalized.
         val byUrl = LinkedHashMap<String, MutableList<Element>>()
-        scope.select("a[href*=\"watch1.php?vid=\"]").forEach { a ->
-            val href = fixUrl(a.attr("href"))
+        scope.select("a[href*=\"/episode/\"], a[href*=\"watch1.php?vid=\"]").forEach { a ->
+            val href = normalizeUrl(a.attr("href"))
             byUrl.getOrPut(href) { mutableListOf() } += a
         }
         // v13: series hub cards, scoped to the series grids only — the
-        // series2 anchors elsewhere (search sidebar, footer) are
+        // /series/ anchors elsewhere (search sidebar, footer) are
         // unrelated titles and must never become results.
-        select(".pcg-all-series-grid a[href*=\"series2.php?id=\"], " +
+        select(".pcg-all-series-grid a[href*=\"/series/\"], " +
+            ".pcg-all-series-grid a[href*=\"series2.php?id=\"], " +
+            ".pcg-series-grid a[href*=\"/series/\"], " +
             ".pcg-series-grid a[href*=\"series2.php?id=\"]").forEach { a ->
-            val href = fixUrl(a.attr("href"))
+            val href = normalizeUrl(a.attr("href"))
             byUrl.getOrPut(href) { mutableListOf() } += a
         }
         val merged = ArrayList<SearchResponse>()
@@ -614,7 +655,7 @@ class BrestjProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse {
         val document = fetchPage(url)?.document
             ?: throw ErrorLoadingException("No page")
-        val isHub = url.contains("series2.php")
+        val isHub = url.contains("/series/") || url.contains("series2.php")
         val rawTitle = document.selectFirst("meta[property=\"og:title\"]")?.attr("content")
             ?: document.title()
         // Hub pages title themselves "مسلسل <name>" with no og tags.
@@ -668,12 +709,12 @@ class BrestjProvider : MainAPI() {
         // Walk the page in document order, tracking the season from
         // the most recent "الموسم N" heading.
         var trackedSeason: Int? = null
-        document.select("h1, h2, h3, h4, a[href*=\"watch1.php?vid=\"]").forEach { el ->
+        document.select("h1, h2, h3, h4, a[href*=\"/episode/\"], a[href*=\"watch1.php?vid=\"]").forEach { el ->
             if (el.tagName().startsWith("h")) {
                 seasonOfOrNull(el.text().trim())?.let { trackedSeason = it }
                 return@forEach
             }
-            val href = fixUrl(el.attr("href"))
+            val href = normalizeUrl(el.attr("href"))
             val group = groups.getOrPut(href) { EpGroup(trackedSeason) }
             val anchorText = el.text().trim().replace(Regex("""\s+"""), " ")
             // Numbered episode strip: the anchor's whole text is "N حلقة".
@@ -766,8 +807,8 @@ class BrestjProvider : MainAPI() {
                         val res = app.get(searchUrl, headers = browserHeaders)
                         if (res.code != 200) null else res.document
                     }.getOrNull() ?: break
-                    searchDoc.select("a[href*=\"watch1.php?vid=\"]").forEach { a ->
-                        val href = fixUrl(a.attr("href"))
+                    searchDoc.select("a[href*=\"/episode/\"], a[href*=\"watch1.php?vid=\"]").forEach { a ->
+                        val href = normalizeUrl(a.attr("href"))
                         if (href in seenHrefs) return@forEach
                         val epTitle = cleanTitle(
                             a.attr("title").ifBlank { a.text() }
@@ -981,7 +1022,10 @@ class BrestjProvider : MainAPI() {
         // Field diagnostics: stage markers are surfaced as one DEBUG
         // source on an unroutable address when nothing playable is found.
         val diag = mutableListOf<String>()
-        val vid = Regex("""vid=([a-z0-9]+)""").find(data)?.groupValues?.get(1)
+        // v18: episode data is /episode/<id>/ now (ids can be
+        // mixed-case); the old vid= shape is still accepted.
+        val vid = Regex("""/episode/([A-Za-z0-9]+)""").find(data)?.groupValues?.get(1)
+            ?: Regex("""vid=([A-Za-z0-9]+)""").find(data)?.groupValues?.get(1)
         if (vid == null) {
             diag += "vid:missing"
             emitDebug(diag, callback)
@@ -1086,7 +1130,7 @@ class BrestjProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     name,
-                    "DEBUG Brestj v17 | " + diag.joinToString(" | "),
+                    "DEBUG Brestj v18 | " + diag.joinToString(" | "),
                     "https://127.0.0.1/brestj-debug.m3u8",
                     ExtractorLinkType.M3U8
                 ) {

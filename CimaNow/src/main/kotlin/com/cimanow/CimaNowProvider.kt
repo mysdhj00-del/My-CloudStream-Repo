@@ -1,0 +1,1464 @@
+package com.cimanow
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import com.lagradost.cloudstream3.CloudStreamApp
+import com.lagradost.cloudstream3.HomePageResponse
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.SearchResponseList
+import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.TrailerData
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.fixUrl
+import com.lagradost.cloudstream3.fixUrlNull
+import com.lagradost.cloudstream3.mainPageOf
+import com.lagradost.cloudstream3.newAnimeSearchResponse
+import com.lagradost.cloudstream3.newEpisode
+import com.lagradost.cloudstream3.newHomePageResponse
+import com.lagradost.cloudstream3.newMovieLoadResponse
+import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newTvSeriesLoadResponse
+import com.lagradost.cloudstream3.newTvSeriesSearchResponse
+import com.lagradost.cloudstream3.network.CloudflareKiller
+import com.lagradost.cloudstream3.toNewSearchResponseList
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.loadExtractor
+import com.lagradost.cloudstream3.utils.newExtractorLink
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+
+/**
+ * CimaNow v1 (2026-12-31): cimanow.cc (سيما ناو), built to the
+ * Brestj/MovizLand/HotCima/Elif standing spec after the third-party
+ * cimanow addon crashed on the user's CloudStream 4.9.0+ with a
+ * NoSuchMethodError on the Episode constructor. This build uses only
+ * helper constructors (newEpisode / new*SearchResponse /
+ * newExtractorLink), never a direct Episode(...) call.
+ *
+ * Site: WordPress, theme "Cima Now New". Landing / is marketing;
+ * catalog at /الاحدث/ (1628 pages), /الاكثر-مشاهدة/, /category/<slug>/.
+ * Sandbox is Cloudflare-walled on HTML (403 challenge; sitemaps pass),
+ * so structure was mapped via sitemap census (121 categories) + text
+ * crawler + studied reference code (kemo1111 MyPrivateCinema CimaNow
+ * parser/watch, verified by its author 2026-11-28; Arabico's shipped
+ * CimaNow artifact is actually Braflix, ImZaw source is an old shape
+ * with the crashing constructor — neither copied). Home ships every
+ * presented section: latest, most-watched, Ramadan 2026-2017, series
+ * and film mains, programs, kids, plays, concerts, complete seasons,
+ * series/program year shelves, release years 2026-2010, diagnostic
+ * row last. Excluded: غير مصنف, news, per-title tags, Quality terms,
+ * actor/director/writer archives, assemblies (no archive page),
+ * parent categories (union duplicates), release years before 2010.
+ * Grid cards only (div.owl-body > a): the featured slider repeats
+ * identically on every category/search page, proven page 1 vs 2.
+ * All pages sideways (cursor + seen sets + fetch-ahead, hasNext from
+ * pager only; past-end = landing fallback, zero cards, lane ends),
+ * one poster per series home + search, complete episodes (hub list +
+ * sibling-hub/search merge, dedup season/episode/variant), full paged
+ * search, Trailer v4, unroutable DEBUG with stage + per-host trail.
+ *
+ * Playback chain (studied, NOT byte-proven from the sandbox): detail
+ * watch button is a freex2line shortlink whose base64 decodes to
+ * <detail>/watching/; the watching page needs a token from a Turnstile
+ * gate and is served encrypted (legacy XOR / AtobConfig formats);
+ * decrypted page lists servers ul#watch li[data-index][data-id];
+ * each server resolves via core.php?action=switch to an iframe embed
+ * (upns/uqload/filemoon/ok/vk classes), then dig-first + extractor +
+ * relay last. v1 tries automatic stages only and names the failing
+ * stage in DEBUG (freex/watch/dec/sw); if the token gate blocks on
+ * device, that screenshot decides the next step. Home safety (Elif
+ * v2 lesson): plain 10 s, ONE bounded solve per call, cooldown on any
+ * solver failure, Throwable isolation, DIAG card on any empty first
+ * page, diagnostic row, load() diagnostic page instead of throwing.
+ * Home can never return nothing.
+ */
+class CimaNowProvider : MainAPI() {
+    override var mainUrl = "https://cimanow.cc"
+    override var name = "CimaNow"
+    override var lang = "ar"
+    override val hasMainPage = true
+    override val hasQuickSearch = false
+    override val usesWebView = true
+    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
+    override var sequentialMainPage = true
+
+    companion object {
+        private val killerLock = Any()
+        @Volatile private var killer: CloudflareKiller? = null
+        @Volatile private var solveBlockedUntilMs: Long = 0L
+        @Volatile private var solveAttempts: Int = 0
+
+        /** Per-section home diagnostic record (Brestj v19 pattern). */
+        class DiagRecord(
+            val name: String, val code: Int, val bytes: Int,
+            val parsed: Int, val fresh: Int, val state: String,
+            val via: String, val title: String, val error: String,
+            val elapsedMs: Long
+        )
+        val diagRecords = java.util.concurrent.ConcurrentHashMap<String, DiagRecord>()
+        fun cooldownRemainingSec(): Long =
+            maxOf(0L, (solveBlockedUntilMs - System.currentTimeMillis()) / 1000)
+        fun solveAttemptCount(): Int = solveAttempts
+        fun hasPersistedCookie(): Boolean = persistedCookie() != null
+        private const val SOLVE_COOLDOWN_MS = 60_000L
+        private const val COOKIE_TTL_MS = 30 * 60 * 1000L
+        private const val SOLVED_UA =
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+        private fun currentKiller(): CloudflareKiller {
+            var k = killer
+            if (k == null) synchronized(killerLock) {
+                k = killer ?: CloudflareKiller().also { killer = it }
+            }
+            return k!!
+        }
+        private fun resetKiller() = synchronized(killerLock) { killer = null }
+        private fun noteSolveFailed() {
+            resetKiller()
+            solveBlockedUntilMs = System.currentTimeMillis() + SOLVE_COOLDOWN_MS
+        }
+        val isTv: Boolean by lazy {
+            runCatching {
+                val ctx = CloudStreamApp.context ?: return@runCatching false
+                val uiMode = ctx.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
+                uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+                    ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+            }.getOrDefault(false)
+        }
+        private fun prefs(): SharedPreferences? = runCatching {
+            CloudStreamApp.context?.getSharedPreferences("cimanow_prefs", Context.MODE_PRIVATE)
+        }.getOrNull()
+        private fun persistCookie(cookie: String) {
+            runCatching {
+                prefs()?.edit()?.putString("cf_cookie", cookie)
+                    ?.putLong("cf_cookie_ts", System.currentTimeMillis())?.apply()
+            }
+        }
+        private fun persistedCookie(): String? {
+            val p = prefs() ?: return null
+            val ts = p.getLong("cf_cookie_ts", 0L)
+            if (ts == 0L || System.currentTimeMillis() - ts > COOKIE_TTL_MS) return null
+            return p.getString("cf_cookie", null)
+        }
+        private fun persistSolvedClearance() {
+            val cookies = killer?.savedCookies?.entries
+                ?.firstOrNull { it.key.contains("cimanow.cc") }?.value ?: return
+            if (cookies.isNotEmpty()) {
+                persistCookie(cookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
+            }
+        }
+        private fun isChallengeText(text: String): Boolean =
+            text.contains("Just a moment", true) ||
+                text.contains("challenges.cloudflare.com", true) ||
+                text.contains("cf-chl", true) ||
+                text.contains("Verify you are human", true) ||
+                text.contains("ستوب!") ||
+                text.contains("المخرج عايز كدة")
+        private fun isChallengePage(code: Int, text: String): Boolean =
+            text.contains("<title>Just a moment...</title>") ||
+                ((code == 403 || code == 503) && isChallengeText(text))
+    }
+
+    private val browserUA = SOLVED_UA
+    private val browserHeaders = mapOf(
+        "User-Agent" to SOLVED_UA,
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept-Language" to "ar-EG,ar;q=0.9,en-US;q=0.8,en;q=0.7",
+        "sec-ch-ua" to "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Google Chrome\";v=\"120\"",
+        "sec-ch-ua-mobile" to "?1",
+        "sec-ch-ua-platform" to "\"Android\"",
+        "Upgrade-Insecure-Requests" to "1"
+    )
+
+    private data class SiteFetch(val code: Int, val text: String, val via: String, val finalUrl: String = "")
+
+    private suspend fun fetchSite(url: String, allowSolve: Boolean): SiteFetch? {
+        val saved = persistedCookie()
+        val headers = if (saved == null) browserHeaders else browserHeaders + ("Cookie" to saved)
+        val plain = runCatching {
+            val r = app.get(url, headers = headers, timeout = 10)
+            Triple(r.code, r.text, r.url)
+        }.getOrNull()
+        if (plain != null && plain.first == 200 && !isChallengeText(plain.second)) {
+            return SiteFetch(plain.first, plain.second, if (saved == null) "plain" else "plain+cookie", plain.third)
+        }
+        if (plain != null && plain.first >= 400 && !isChallengePage(plain.first, plain.second)) {
+            return SiteFetch(plain.first, plain.second, "plain", plain.third)
+        }
+        if (!allowSolve) {
+            return plain?.let { SiteFetch(it.first, it.second, "challenged-tv", it.third) }
+        }
+        if (System.currentTimeMillis() < solveBlockedUntilMs) {
+            return plain?.let { SiteFetch(it.first, it.second, "challenged-cool", it.third) }
+        }
+        // ONE bounded solve attempt per call; ANY failure starts the
+        // cooldown so sequential sections never stack solve burns.
+        synchronized(killerLock) { solveAttempts++ }
+        val solved = runCatching {
+            val r = app.get(url, headers = browserHeaders, interceptor = currentKiller(), timeout = 70)
+            Triple(r.code, r.text, r.url)
+        }.getOrNull()
+        if (solved != null && solved.first == 200 && !isChallengeText(solved.second)) {
+            persistSolvedClearance()
+            return SiteFetch(solved.first, solved.second, "solved", solved.third)
+        }
+        noteSolveFailed()
+        return plain?.let { SiteFetch(it.first, it.second, "challenged", it.third) }
+    }
+
+    private fun encSeg(s: String): String =
+        java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+
+    private fun cat(slug: String): String = "$mainUrl/category/${encSeg(slug)}/"
+
+    private val diagData = "$mainUrl/home/#cimanow-diag"
+
+    override val mainPage = mainPageOf(*buildSections().toTypedArray())
+
+    private fun buildSections(): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        out += "$mainUrl/${encSeg("الاحدث")}/" to "أحدث الإضافات"
+        out += "$mainUrl/${encSeg("الاكثر-مشاهدة")}/" to "الأكثر مشاهدة"
+        for (y in 2026 downTo 2017) out += cat("رمضان-$y") to "مسلسلات رمضان $y"
+        out += cat("مسلسلات-عربية") to "مسلسلات عربية"
+        out += cat("مسلسلات-اجنبية") to "مسلسلات أجنبية"
+        out += cat("مسلسلات-تركية") to "مسلسلات تركية"
+        out += cat("مسلسلات-كورية") to "مسلسلات كورية"
+        out += cat("مسلسلات-انيميشن") to "مسلسلات انيميشن"
+        out += cat("مسلسلات-نتفليكس") to "مسلسلات نتفليكس"
+        out += cat("افلام-اجنبية") to "أفلام أجنبية"
+        out += cat("افلام-عربية") to "أفلام عربية"
+        out += cat("افلام-انيميشن") to "أفلام انيميشن"
+        out += cat("افلام-هندية") to "أفلام هندية"
+        out += cat("افلام-تركية") to "أفلام تركية"
+        out += cat("افلام-كورية") to "أفلام كورية"
+        out += cat("افلام-نتفليكس") to "أفلام نتفليكس"
+        out += cat("افلام-مارفل") to "أفلام مارفل"
+        out += cat("افلام-قصيرة") to "أفلام قصيرة"
+        out += cat("افلام-وثائقية") to "أفلام وثائقية"
+        out += cat("البرامج-التلفزيونية") to "برامج تلفزيونية"
+        out += cat("اطفال") to "أطفال"
+        out += cat("مسرحيات") to "مسرحيات"
+        out += cat("حفلات") to "حفلات"
+        out += cat("مواسم-كاملة") to "مواسم كاملة"
+        // Series / program year shelves exactly as the site presents
+        // them (category sitemap census 2026-12-31).
+        for (y in listOf(2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017, 2016, 2015, 2014, 2013, 2010, 2005, 2004, 2003, 2001)) {
+            out += cat("مسلسلات-عربية-$y") to "مسلسلات عربية $y"
+        }
+        for (y in 2026 downTo 2005) out += cat("مسلسلات-اجنبية-$y") to "مسلسلات أجنبية $y"
+        for (y in listOf(2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017, 2016, 2015, 2014, 2012, 2011)) {
+            out += cat("مسلسلات-تركية-مترجمة-$y") to "مسلسلات تركية مترجمة $y"
+        }
+        for (y in 2021 downTo 2017) out += cat("مسلسلات-تركية-مدبلجة-$y") to "مسلسلات تركية مدبلجة $y"
+        for (y in listOf(2026, 2025, 2024, 2023, 2022, 2021, 2020, 2007, 2005, 2003)) {
+            out += cat("مسلسلات-انيميشن-$y") to "مسلسلات انيميشن $y"
+        }
+        for (y in listOf(2025, 2024, 2021, 2020, 2019, 2018)) {
+            out += cat("مسلسلات-انيميشن-مترجمة-$y") to "مسلسلات انيميشن مترجمة $y"
+        }
+        for (y in 2026 downTo 2015) out += cat("برامج-تلفزيونية-$y") to "برامج تلفزيونية $y"
+        out += cat("حفلات-2021") to "حفلات 2021"
+        for (y in 2026 downTo 2010) out += "$mainUrl/release-year/$y/" to "إصدارات $y"
+        out += diagData to "تشخيص CimaNow v1"
+        return out
+    }
+
+    private fun cleanTitle(raw: String): String = raw.trim()
+        .replace(Regex("""\s+"""), " ")
+        .replace(Regex("""\s*\|\s*سيما ناو.*$"""), "")
+        .trim()
+
+    private fun isAnimeTitle(title: String): Boolean =
+        title.contains("انمي") || title.contains("أنمي") || title.contains("انيميشن") ||
+            title.contains("كرتون")
+
+    /** Series core for one-poster grouping: strip episode/season
+     *  suffixes and variant markers. Null when not episode-shaped. */
+    private fun seriesCore(title: String): String? {
+        if (!title.contains("الحلقة") && !title.contains("الموسم") &&
+            !Regex("""\sج\d{1,2}\s*$""").containsMatchIn(title)
+        ) return null
+        var s = cleanTitle(title)
+        s = s.replace(Regex("""\s*الحلقة\s+.*$"""), "")
+        s = s.replace(Regex("""\s*الموسم\s+.*$"""), "")
+        s = s.replace(Regex("""\s+ج\d{1,2}\s*$"""), "")
+        s = s.replace(Regex("""\s+(مترجمة|مترجم|مدبلجة|مدبلج|HD)\s*$""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""\s+(19|20)\d{2}\s*$"""), "")
+        return s.trim().ifBlank { null }
+    }
+
+    private fun normKey(s: String): String = s.lowercase(java.util.Locale.ROOT)
+        .replace(Regex("""[^\p{L}\p{N}]+"""), "")
+        .replace("ة", "ه").replace("ى", "ي").replace("إ", "ا")
+        .replace("أ", "ا").replace("آ", "ا")
+
+    private fun buildCard(title: String, href: String, poster: String?, year: Int?, isSeries: Boolean): SearchResponse {
+        val y = year ?: Regex("""(19|20)\d{2}""").find(title)?.value?.toIntOrNull()
+        return when {
+            isAnimeTitle(title) -> newAnimeSearchResponse(title, href, TvType.Anime) {
+                posterUrl = poster; this.year = y
+            }
+            isSeries -> newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                posterUrl = poster; this.year = y
+            }
+            else -> newMovieSearchResponse(title, href, TvType.Movie) {
+                posterUrl = poster; this.year = y
+            }
+        }
+    }
+
+    private fun posterFrom(img: Element?): String? {
+        if (img == null) return null
+        val lazy = img.attr("data-src").trim()
+        if (lazy.isNotBlank() && !lazy.contains("loading.svg")) return fixUrlNull(lazy)
+        val src = img.attr("src").trim()
+        if (src.isNotBlank() && !src.contains("loading.svg")) return fixUrlNull(src)
+        return null
+    }
+
+    /** Grid cards (div.owl-body > a). The featured slider repeats on
+     *  every page and is never parsed. Layered fallbacks, first
+     *  nonempty shape wins; one poster per series by core key. */
+    private fun parseCards(doc: Document): List<SearchResponse> {
+        var anchors = doc.select("div.owl-body > a[href]")
+        if (anchors.isEmpty()) anchors = doc.select("a[href]:has(> ul li[aria-label=title]), a[href]:has(li[aria-label=title])")
+        if (anchors.isEmpty()) {
+            anchors = doc.select("a[href*=\"/selary/\"]").filter {
+                it.selectFirst("img") != null
+            }.let { org.jsoup.select.Elements(it) }
+        }
+        val byUrl = LinkedHashMap<String, SearchResponse>()
+        for (a in anchors) {
+            runCatching {
+                val href = fixUrl(a.attr("href")).trim()
+                if (href.isBlank() || href.contains("/news/") ||
+                    href.contains("/category/") || href.contains("freex2line")
+                ) return@runCatching
+                val titleEl = a.selectFirst("li[aria-label=title]")
+                val rawTitle = titleEl?.ownText()?.trim()?.ifBlank { null }
+                    ?: a.selectFirst("img")?.attr("alt")?.trim().orEmpty()
+                if (rawTitle.isBlank()) return@runCatching
+                val title = cleanTitle(rawTitle)
+                val year = a.selectFirst("li[aria-label=year]")?.text()
+                    ?.let { Regex("""(19|20)\d{2}""").find(it)?.value?.toIntOrNull() }
+                val tabs = a.select("li[aria-label=tab]").map { it.text().trim() }
+                val category = tabs.firstOrNull().orEmpty()
+                val isSeries = href.contains("/selary/") ||
+                    a.selectFirst("li[aria-label=episode]") != null ||
+                    category.contains("مسلسل") || category.contains("برامج") ||
+                    category.contains("رمضان") || title.contains("الحلقة")
+                val poster = posterFrom(a.selectFirst("img.lazy[data-src]"))
+                    ?: posterFrom(a.selectFirst("img"))
+                byUrl.putIfAbsent(href, buildCard(title, href, poster, year, isSeries))
+            }
+        }
+        val out = mutableListOf<SearchResponse>()
+        val seenSeries = HashSet<String>()
+        for (item in byUrl.values) {
+            val core = seriesCore(item.name)
+            if (core == null) { out += item; continue }
+            if (!seenSeries.add(normKey(core))) continue
+            // Episode-shaped card: show the series poster once, under
+            // the core name; load() merges the full episode list.
+            val isEpCard = item.name.contains("الحلقة")
+            out += if (isEpCard) {
+                buildCard(core, item.url, item.posterUrl, null, true)
+            } else item
+        }
+        return out
+    }
+
+    private fun hasNextPage(doc: Document, sitePage: Int): Boolean {
+        val next = sitePage + 1
+        if (doc.selectFirst("a[href*=\"/page/$next/\"], a[href*=\"paged=$next\"], a.next, link[rel=next]") != null) {
+            return true
+        }
+        return doc.select("a.page-numbers, .pagination a, nav.pagination a")
+            .any { it.text().trim() == next.toString() }
+    }
+
+    private class SectionState {
+        var nextSitePage = 1
+        val seen = HashSet<String>()
+        val seenSeries = HashSet<String>()
+    }
+    private val sectionStates = HashMap<String, SectionState>()
+
+    private fun sectionUrl(data: String, sitePage: Int): String {
+        if (sitePage <= 1) return data
+        val base = if (data.endsWith("/")) data else "$data/"
+        return "${base}page/$sitePage/"
+    }
+
+    private fun pageTitleOf(text: String): String =
+        Regex("""<title>([^<]{0,120})</title>""", RegexOption.IGNORE_CASE)
+            .find(text.take(4000))?.groupValues?.get(1)?.trim().orEmpty()
+
+    private fun diagCard(title: String, index: Int): SearchResponse =
+        newMovieSearchResponse(title, "https://127.0.0.1/cimanow-diag/$index", TvType.Movie) {
+            posterUrl = null
+        }
+
+    /** Last home row: fetches nothing, renders per-section records. */
+    private fun diagnosticRow(request: MainPageRequest): HomePageResponse {
+        val cards = mutableListOf<SearchResponse>()
+        val contentSections = mainPage.filter { it.data != diagData }
+        val recorded = contentSections.count { diagRecords.containsKey(it.data) }
+        cards += diagCard(
+            "تشخيص CimaNow v1 | جلسة | records=$recorded/${contentSections.size} | " +
+                "dev=${if (isTv) "TV" else "PH"} | cookie=${if (hasPersistedCookie()) "yes" else "no"} | " +
+                "cooldown=${cooldownRemainingSec()}s | solves=${solveAttemptCount()}",
+            -1
+        )
+        contentSections.forEachIndexed { index, section ->
+            val rec = diagRecords[section.data]
+            cards += if (rec == null) {
+                diagCard("pending | no fetch recorded | ${section.name}", index)
+            } else {
+                diagCard(
+                    "${rec.code} | ${rec.bytes / 1024}KB | ${rec.fresh} fresh/${rec.parsed} parsed | " +
+                        "${rec.state} | via=${rec.via} | ${rec.elapsedMs / 1000}s | ${rec.name}",
+                    index
+                )
+            }
+        }
+        return newHomePageResponse(request.name, cards, false)
+    }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        if (request.data == diagData) return diagnosticRow(request)
+        val t0 = System.currentTimeMillis()
+        val state = synchronized(sectionStates) {
+            if (page <= 1) SectionState().also { sectionStates[request.data] = it }
+            else sectionStates.getOrPut(request.data) { SectionState().apply { nextSitePage = page } }
+        }
+        val fresh = mutableListOf<SearchResponse>()
+        var hasNext = false
+        var fetches = 0
+        var lastVia = "none"
+        var lastCode = -1
+        var lastBytes = 0
+        var lastTitle = ""
+        var parsedTotal = 0
+        var errorText = ""
+        try {
+            while (fresh.size < 10 && fetches < 4) {
+                val sitePage = state.nextSitePage
+                val fetch = fetchSite(sectionUrl(request.data, sitePage), allowSolve = !isTv)
+                fetches++
+                state.nextSitePage = sitePage + 1
+                if (fetch == null) break
+                lastVia = fetch.via; lastCode = fetch.code
+                lastBytes = fetch.text.toByteArray(Charsets.UTF_8).size
+                lastTitle = pageTitleOf(fetch.text)
+                if (fetch.code != 200 || isChallengeText(fetch.text)) break
+                val doc = Jsoup.parse(fetch.text, request.data)
+                val cards = parseCards(doc)
+                parsedTotal += cards.size
+                var freshHere = 0
+                for (card in cards) {
+                    val core = seriesCore(card.name) ?: card.name
+                    if (!state.seen.add(card.url)) continue
+                    if ((card.type == TvType.TvSeries || card.type == TvType.Anime) &&
+                        !state.seenSeries.add(normKey(core))
+                    ) continue
+                    fresh += card; freshHere++
+                }
+                hasNext = cards.isNotEmpty() && freshHere > 0 && hasNextPage(doc, sitePage)
+                if (!hasNext) break
+            }
+        } catch (e: Throwable) {
+            if (e.javaClass.name.endsWith("CancellationException")) throw e
+            hasNext = false
+            errorText = e.javaClass.simpleName + ": " + (e.message ?: "")
+        }
+        if (page <= 1) {
+            val stateWord = when {
+                errorText.isNotBlank() -> "exception"
+                lastCode == -1 -> "no-response"
+                lastCode == 200 && lastTitle.contains("Just a moment") -> "CF-challenge"
+                lastVia.startsWith("challenged") -> "CF-challenge"
+                lastCode != 200 -> "http-error"
+                parsedTotal == 0 -> "zero-cards"
+                else -> "content"
+            }
+            diagRecords[request.data] = DiagRecord(
+                request.name, lastCode, lastBytes, parsedTotal, fresh.size,
+                stateWord, lastVia, lastTitle, errorText,
+                System.currentTimeMillis() - t0
+            )
+        }
+        if (fresh.isEmpty() && page <= 1) {
+            val diag = buildCard(
+                "تشخيص CimaNow v1 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
+                "$mainUrl/home/", null, null, false
+            )
+            return newHomePageResponse(request.name, listOf(diag), false)
+        }
+        return newHomePageResponse(request.name, fresh, hasNext)
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> =
+        search(query, 1)?.items ?: emptyList()
+
+    override suspend fun search(query: String, page: Int): SearchResponseList? {
+        if (query.isBlank() || page < 1) {
+            return emptyList<SearchResponse>().toNewSearchResponseList(false)
+        }
+        val q = java.net.URLEncoder.encode(query.trim(), "UTF-8")
+        val url = "$mainUrl/?s=$q" + if (page > 1) "&paged=$page" else ""
+        val fetch = fetchSite(url, allowSolve = !isTv)
+            ?: return emptyList<SearchResponse>().toNewSearchResponseList(false)
+        if (fetch.code != 200 || isChallengeText(fetch.text)) {
+            return emptyList<SearchResponse>().toNewSearchResponseList(false)
+        }
+        val doc = Jsoup.parse(fetch.text, url)
+        val cards = parseCards(doc)
+        val hasNext = cards.isNotEmpty() && hasNextPage(doc, page)
+        return cards.toNewSearchResponseList(hasNext)
+    }
+
+    private val seasonOrdinals = mapOf(
+        "الأول" to 1, "الاول" to 1, "الثاني" to 2, "الثالث" to 3, "الرابع" to 4,
+        "الخامس" to 5, "السادس" to 6, "السابع" to 7, "الثامن" to 8, "التاسع" to 9,
+        "العاشر" to 10, "الحادي عشر" to 11, "الثاني عشر" to 12
+    )
+    private fun seasonOfOrNull(title: String): Int? {
+        Regex("""الموسم\s+(\d{1,2})""").find(title)?.let {
+            return it.groupValues[1].toIntOrNull()
+        }
+        for ((word, num) in seasonOrdinals) {
+            if (title.contains("الموسم $word") || title.contains("موسم $word")) return num
+        }
+        Regex("""\sج(\d{1,2})(?:\s|$)""").find(" $title ")?.let {
+            return it.groupValues[1].toIntOrNull()
+        }
+        return null
+    }
+    private fun variantOf(title: String): String = when {
+        title.contains("مدبلج") -> "مدبلج"
+        title.contains("مترجم") -> "مترجم"
+        title.contains("VIP") -> "VIP"
+        else -> ""
+    }
+
+    private var cachedDetailUrl: String? = null
+    private var cachedDetailText: String? = null
+
+    private suspend fun diagLoadPage(url: String, title: String, plotText: String): LoadResponse =
+        newMovieLoadResponse(title, url, TvType.Movie, url) {
+            posterUrl = null; plot = plotText
+        }
+
+    override suspend fun load(url: String): LoadResponse {
+        // Diagnostic-row cards: tap opens the full record as text.
+        if (url.startsWith("https://127.0.0.1/cimanow-diag/")) {
+            val index = url.removePrefix("https://127.0.0.1/cimanow-diag/")
+                .toIntOrNull() ?: -1
+            val contentSections = mainPage.filter { it.data != diagData }
+            val plotText = if (index < 0) {
+                val recorded = contentSections.count { diagRecords.containsKey(it.data) }
+                "تشخيص CimaNow v1 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
+                    "dev=${if (isTv) "TV" else "PH"}\ncookie=${if (hasPersistedCookie()) "yes" else "no"}\n" +
+                    "cooldown=${cooldownRemainingSec()}s\nsolves=${solveAttemptCount()}\n" +
+                    "mainUrl=$mainUrl"
+            } else {
+                val section = contentSections.getOrNull(index)
+                val rec = section?.let { diagRecords[it.data] }
+                if (section == null || rec == null) {
+                    "pending | no fetch recorded | ${section?.name ?: "?"}"
+                } else {
+                    "تشخيص CimaNow v1 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
+                        "parsed=${rec.parsed}\nfresh=${rec.fresh}\nstate=${rec.state}\n" +
+                        "via=${rec.via}\ntitle=${rec.title}\nerror=${rec.error}\n" +
+                        "elapsed=${rec.elapsedMs}ms\nurl=${section.data}"
+                }
+            }
+            return diagLoadPage(url, "تشخيص CimaNow v1", plotText)
+        }
+        val fetch = fetchSite(url, allowSolve = true)
+        if (fetch == null || fetch.code != 200 || isChallengeText(fetch.text)) {
+            return diagLoadPage(
+                url, "تشخيص CimaNow v1 | تعذر فتح التفاصيل",
+                "code=${fetch?.code ?: -1}\nvia=${fetch?.via ?: "null"}\n" +
+                    "dev=${if (isTv) "TV" else "PH"}\nurl=$url"
+            )
+        }
+        cachedDetailUrl = url; cachedDetailText = fetch.text
+        val doc = Jsoup.parse(fetch.text, url)
+        val rawTitle = doc.selectFirst("meta[property=\"og:title\"]")?.attr("content")?.trim()
+            ?: doc.selectFirst("h1")?.text()?.trim()
+            ?: doc.title()
+        val title = cleanTitle(rawTitle)
+        if (title.isBlank() || title.contains("Just a moment") ||
+            title.contains("عندما يكون للمشاهدة")
+        ) {
+            return diagLoadPage(
+                url, "تشخيص CimaNow v1 | تعذر فتح التفاصيل",
+                "no title (landing fallback?)\ndev=${if (isTv) "TV" else "PH"}\nurl=$url"
+            )
+        }
+        val poster = fixUrlNull(doc.selectFirst("meta[property=\"og:image\"]")?.attr("content"))
+            ?: posterFrom(doc.selectFirst("article picture img"))
+            ?: posterFrom(doc.selectFirst("article img"))
+        val plot = doc.selectFirst("li[aria-label=story] p")?.text()?.trim()?.ifBlank { null }
+            ?: doc.selectFirst("meta[name=\"description\"]")?.attr("content")?.trim()?.ifBlank { null }
+            ?: doc.selectFirst("meta[property=\"og:description\"]")?.attr("content")?.trim()?.ifBlank { null }
+        val year = doc.selectFirst("a[href*=release-year]")?.text()
+            ?.let { Regex("""(19|20)\d{2}""").find(it)?.value?.toIntOrNull() }
+            ?: Regex("""(19|20)\d{2}""").find(title)?.value?.toIntOrNull()
+        val actors = doc.select("a[href*=\"/actor/\"]").map { it.text().trim() }
+            .filter { it.isNotBlank() }.distinct()
+        val category = doc.selectFirst("article li a[href*=category]")?.text().orEmpty()
+        val isHub = url.contains("/selary/")
+        val core = seriesCore(title) ?: title
+        val coreKey = normKey(
+            core.removePrefix("مسلسل").removePrefix("برنامج").removePrefix("انمي").trim()
+        )
+
+        class Collected(val season: Int, val ep: Int?, val variant: String, val title: String, val href: String)
+        val collected = mutableListOf<Collected>()
+        val seenHrefs = HashSet<String>()
+        val seenTriples = HashSet<Triple<Int, Int, String>>()
+        fun addCollected(season: Int, ep: Int?, variant: String, epTitle: String, href: String) {
+            if (!seenHrefs.add(href)) return
+            if (ep != null && !seenTriples.add(Triple(season, ep, variant))) return
+            collected += Collected(season, ep, variant, epTitle, href)
+        }
+
+        /** Episode anchors on a hub/detail page, grouped by URL with
+         *  the most informative variant winning (Brestj lesson: an
+         *  info-less anchor must never poison the seen set). */
+        fun collectEpisodes(d: Document, hubSeason: Int?, requireCore: Boolean) {
+            val scoped = d.select(
+                "div.episodes-list a[href], ul.episodes a[href], div.season-episode a[href], " +
+                    ".episode-item a[href], div.episode a[href]"
+            )
+            val anchors = if (scoped.isNotEmpty()) scoped else d.select("a[href]")
+            var trackedSeason: Int? = hubSeason
+            val byUrl = LinkedHashMap<String, MutableList<Triple<Int?, Int?, String>>>()
+            for (el in anchors) {
+                val href = fixUrl(el.attr("href")).trim()
+                if (href.isBlank() || href.contains("/selary/") ||
+                    href.contains("/category/") || href.contains("freex2line") ||
+                    href.contains("/actor/") || href.contains("/release-year/")
+                ) continue
+                val text = cleanTitle(
+                    el.attr("title").ifBlank { el.text() }
+                        .ifBlank { el.selectFirst("img")?.attr("alt").orEmpty() }
+                )
+                val slug = try {
+                    java.net.URLDecoder.decode(href, "UTF-8")
+                } catch (_: Exception) { href }
+                val epNum = Regex("""الحلقة\s+(\d{1,4})""").find(text)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Regex("""الحلقة-(\d{1,4})""").find(slug)?.groupValues?.get(1)?.toIntOrNull()
+                if (epNum == null) {
+                    // Season tab headings carry no episode number.
+                    if (text.contains("الموسم")) seasonOfOrNull(text)?.let { trackedSeason = it }
+                    continue
+                }
+                if (requireCore && coreKey.length >= 3 &&
+                    !normKey(text).contains(coreKey) && !normKey(slug).contains(coreKey)
+                ) continue
+                val season = seasonOfOrNull(text) ?: trackedSeason ?: hubSeason ?: 1
+                byUrl.getOrPut(href) { mutableListOf() } += Triple(epNum, season, text)
+            }
+            for ((href, variants) in byUrl) {
+                val best = variants.maxByOrNull { it.third.length } ?: continue
+                addCollected(best.second ?: 1, best.first, variantOf(best.third), best.third, href)
+            }
+        }
+
+        val hubSeason = seasonOfOrNull(title)
+        collectEpisodes(doc, hubSeason, requireCore = false)
+        val looksSeries = isHub || collected.isNotEmpty() ||
+            category.contains("مسلسل") || category.contains("برامج") ||
+            title.contains("الحلقة") || doc.text().contains("الحلقات")
+
+        // Sibling merge via search: other season hubs (ج1/ج2) and
+        // episode posts the hub strip may not list. Bounded pages,
+        // no zero-new early stop (Brestj v17 lesson).
+        if (looksSeries) {
+            var searchCore = core.removePrefix("مسلسل").removePrefix("برنامج")
+                .removePrefix("انمي").trim()
+                .replace(Regex("""\s+(مترجمة|مترجم|مدبلجة|مدبلج|VIP)\s*$""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\s+ج\d{1,2}\s*$"""), "")
+                .replace(Regex("""\s+(19|20)\d{2}\s*$"""), "").trim()
+            if (searchCore.length >= 3) {
+                val siblingHubs = LinkedHashSet<String>()
+                for (page in 1..8) {
+                    val searchUrl = "$mainUrl/?s=" +
+                        java.net.URLEncoder.encode(searchCore, "UTF-8") +
+                        if (page > 1) "&paged=$page" else ""
+                    val searchFetch = fetchSite(searchUrl, allowSolve = !isTv) ?: break
+                    if (searchFetch.code != 200 || isChallengeText(searchFetch.text)) break
+                    val searchDoc = Jsoup.parse(searchFetch.text, searchUrl)
+                    // Episode cards straight from search results.
+                    collectEpisodes(searchDoc, null, requireCore = true)
+                    for (card in parseCards(searchDoc)) {
+                        if (card.url.contains("/selary/") && card.url != url &&
+                            normKey(seriesCore(card.name) ?: card.name).contains(coreKey)
+                        ) siblingHubs += card.url
+                    }
+                    if (!hasNextPage(searchDoc, page)) break
+                }
+                for (hubUrl in siblingHubs.take(4)) {
+                    val hubFetch = fetchSite(hubUrl, allowSolve = !isTv) ?: continue
+                    if (hubFetch.code != 200 || isChallengeText(hubFetch.text)) continue
+                    val hubDoc = Jsoup.parse(hubFetch.text, hubUrl)
+                    val hubTitle = cleanTitle(
+                        hubDoc.selectFirst("meta[property=\"og:title\"]")?.attr("content")
+                            ?: hubDoc.title()
+                    )
+                    collectEpisodes(hubDoc, seasonOfOrNull(hubTitle), requireCore = true)
+                }
+            }
+        }
+
+        val counts = HashMap<Pair<Int, Int?>, Int>()
+        for (c in collected) if (c.ep != null) counts[c.season to c.ep] = (counts[c.season to c.ep] ?: 0) + 1
+        val episodes = collected.map { c ->
+            newEpisode(c.href) {
+                name = c.ep?.let { n ->
+                    if ((counts[c.season to n] ?: 0) > 1 && c.variant.isNotBlank()) {
+                        "الحلقة $n (${c.variant})"
+                    } else "الحلقة $n"
+                } ?: c.title
+                season = c.season
+                episode = c.ep
+                posterUrl = poster
+            }
+        }.sortedWith(compareBy({ it.season ?: 1 }, { it.episode ?: 0 }))
+
+        val recommendations = parseCards(doc)
+            .filter { it.url != url && normKey(seriesCore(it.name) ?: it.name) != normKey(core) }
+            .take(20)
+        val displayTitle = if (episodes.isNotEmpty()) core else title
+        val siteTrailer = doc.selectFirst("iframe[src*=\"youtube.com/embed/\"]")?.attr("src")
+        return if (episodes.isNotEmpty() && looksSeries) {
+            newTvSeriesLoadResponse(
+                displayTitle, url,
+                if (isAnimeTitle(title)) TvType.Anime else TvType.TvSeries,
+                episodes
+            ) {
+                posterUrl = poster; this.plot = plot; this.year = year
+                this.recommendations = recommendations
+                trailers = trailerFor(displayTitle, isSeries = true, siteTrailer = siteTrailer)
+            }
+        } else {
+            newMovieLoadResponse(
+                title, url,
+                if (isAnimeTitle(title)) TvType.Anime else TvType.Movie,
+                url
+            ) {
+                posterUrl = poster; this.plot = plot; this.year = year
+                this.recommendations = recommendations
+                trailers = trailerFor(title, siteTrailer = siteTrailer)
+            }
+        }
+    }
+
+    private val trailerHeaders = mapOf(
+        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+        "Accept-Language" to "en-US,en;q=0.9"
+    )
+
+    private fun latinTitleCandidates(title: String): List<String> {
+        var t = title.replace(Regex("""[\u0600-\u06FF]+"""), " ")
+        t = t.replace(
+            Regex("""(?i)\b(mtarjm|mudblj|online|web-dl|bluray|hd|hdts|hdcam|webdl)\b"""),
+            " "
+        )
+        t = t.replace(Regex("""[^A-Za-z0-9 :'\-!.,]+"""), " ")
+        t = t.replace(Regex("""\s+"""), " ").trim()
+        t = t.replace(Regex("""\s+(19|20)\d\d\s*$"""), "").trim()
+        if (t.isBlank()) return emptyList()
+        val out = mutableListOf(t)
+        Regex("""\s+\d{1,2}$""").find(t)?.let {
+            val stripped = t.substring(0, it.range.first).trim()
+            if (stripped.isNotBlank()) out += stripped
+        }
+        return out
+    }
+
+    /** Trailer v4: Latin/English titles only, original language,
+     *  exact "official trailer" preferred. The site's own YouTube
+     *  embed is used only when the title itself is Latin. */
+    private suspend fun trailerFor(
+        title: String,
+        isSeries: Boolean = false,
+        siteTrailer: String? = null
+    ): MutableList<TrailerData> {
+        return try {
+            val latins = latinTitleCandidates(title)
+                .filter { cand -> cand.any { it in 'A'..'Z' || it in 'a'..'z' } }
+            if (latins.isEmpty()) return mutableListOf()
+            if (!siteTrailer.isNullOrBlank()) {
+                val id = Regex("""youtube\.com/embed/([A-Za-z0-9_-]{11})""")
+                    .find(siteTrailer)?.groupValues?.get(1)
+                if (id != null) {
+                    return mutableListOf(
+                        TrailerData(
+                            "https://www.youtube.com/watch?v=$id",
+                            "https://www.youtube.com/",
+                            false
+                        )
+                    )
+                }
+            }
+            val year = Regex("""(19|20)\d\d""").find(title)?.value
+            val queries = ArrayList<String>()
+            for (cand in latins) {
+                queries += if (isSeries) "$cand official trailer"
+                else listOfNotNull(cand, year, "official trailer")
+                    .joinToString(" ")
+            }
+            for (q in queries) {
+                val id = youtubeTrailerId(q, latins) ?: continue
+                return mutableListOf(
+                    TrailerData(
+                        "https://www.youtube.com/watch?v=$id",
+                        "https://www.youtube.com/",
+                        false
+                    )
+                )
+            }
+            mutableListOf()
+        } catch (_: Exception) {
+            mutableListOf()
+        }
+    }
+
+    private suspend fun youtubeTrailerId(
+        query: String,
+        names: List<String>
+    ): String? {
+        return try {
+            val url = "https://www.youtube.com/results?search_query=" +
+                java.net.URLEncoder.encode(query, "UTF-8")
+            val html = app.get(url, headers = trailerHeaders).text
+            if (html.isBlank()) return null
+            val idRe = Regex(""""videoId":"([A-Za-z0-9_-]{11})"""")
+            val runsRe =
+                Regex(""""title":\{"runs":\[\{"text":"([^"]{3,120})"""")
+            val simpleRe =
+                Regex(""""title":\{"simpleText":"([^"]{3,120})"""")
+            val lcNames = names.map { it.lowercase(java.util.Locale.ROOT) }
+                .filter { it.length >= 3 }
+            if (lcNames.isEmpty()) return null
+            val dubbedMarks = listOf(
+                "dubbed", "dubs", "doublé", "doublage", "dublado",
+                "dublagem", "dublat", "doblado", "doppiato", "zwiastun",
+                "bande-annonce", "bande annonce", "trailer officiel",
+                "officiel", "oficial", "polski", "français", "francais",
+                "russian", "русский", "трейлер", "дубляж", "озвучка",
+                "hindi", "tamil", "telugu", "español", "italiano",
+                "deutsch", "português", "türkçe", "legendado", "vostfr",
+                "in french", "in polish", "in russian"
+            )
+            val dubWordRe = Regex("""\bdub\b""")
+            val isDubbedTitle = { t: String ->
+                val lt = t.lowercase(java.util.Locale.ROOT)
+                dubWordRe.containsMatchIn(lt) ||
+                    dubbedMarks.any { lt.contains(it) }
+            }
+            val hasNonLatinScript = { t: String ->
+                t.any { c ->
+                    (c in '\u0400'..'\u052F') || (c in '\u0600'..'\u06FF') ||
+                    (c in '\u4E00'..'\u9FFF') || (c in '\u3040'..'\u30FF') ||
+                    (c in '\u0590'..'\u05FF')
+                }
+            }
+            val seen = HashSet<String>()
+            val cands = ArrayList<Pair<String, String>>()
+            for (m in idRe.findAll(html)) {
+                val id = m.groupValues[1]
+                if (!seen.add(id)) continue
+                val end = minOf(html.length, m.range.last + 1200)
+                val window = html.substring(m.range.last, end)
+                val t = runsRe.find(window)?.groupValues?.get(1)
+                    ?: simpleRe.find(window)?.groupValues?.get(1)
+                    ?: continue
+                val lt = t.lowercase(java.util.Locale.ROOT)
+                if (lcNames.none { lt.contains(it) }) continue
+                if (isDubbedTitle(t)) continue
+                if (hasNonLatinScript(t)) continue
+                cands += id to t
+            }
+            for ((id, t) in cands) {
+                if (t.lowercase(java.util.Locale.ROOT)
+                    .contains("official trailer")) return id
+            }
+            for ((id, t) in cands) {
+                val lt = t.lowercase(java.util.Locale.ROOT)
+                if (lt.contains("trailer") || lt.contains("teaser")) {
+                    return id
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Playback: freex shortlink -> watching page (token gate) ->
+    // encrypted page decrypt -> server list -> core.php switch ->
+    // iframe embeds -> dig-first / extractor / relay last.
+    // ---------------------------------------------------------------
+
+    private fun freexLink(html: String): String? {
+        val m = Regex("""https?://rm\.freex2line\.online/loadon/\?link=[A-Za-z0-9+/=_\-]+""").find(html)
+            ?: Regex("""rm\.freex2line\.online/loadon/\?link=[A-Za-z0-9+/=_\-]+""").find(html)
+        return m?.value?.let { if (it.startsWith("http")) it else "https://$it" }
+    }
+
+    private fun decodeB64ToString(blob: String): String? {
+        return try {
+            val norm = blob.replace('-', '+').replace('_', '/')
+            val padded = norm + "=".repeat((4 - norm.length % 4) % 4)
+            String(
+                android.util.Base64.decode(padded, android.util.Base64.DEFAULT),
+                Charsets.UTF_8
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun watchingUrlFromFreex(freexUrl: String): String? {
+        val blob = Regex("""[?&]link=([A-Za-z0-9+/=_-]+)""").find(freexUrl)
+            ?.groupValues?.getOrNull(1) ?: return null
+        val decoded = decodeB64ToString(blob)?.trim() ?: return null
+        return decoded.takeIf { it.startsWith("http") && it.contains("/watching/") }
+    }
+
+    /** Legacy encrypted watch page: key = sum(_oArr) or _dk1-_dk2;
+     *  payload var is '@'-joined base64 digit segments, int XOR key
+     *  per UTF-8 byte. */
+    private fun decryptLegacy(html: String): String? {
+        val key = Regex("""var\s+_oArr\s*=\s*\[([\d,\s]+)\]""").find(html)
+            ?.groupValues?.getOrNull(1)
+            ?.split(",")?.mapNotNull { it.trim().toIntOrNull() }?.sum()
+            ?: run {
+                val dk1 = Regex("""var\s+_dk1\s*=\s*(\d+);""").find(html)
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull()
+                val dk2 = Regex("""var\s+_dk2\s*=\s*(\d+);""").find(html)
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull()
+                if (dk1 != null && dk2 != null) dk1 - dk2 else return null
+            }
+        val varMatch = Regex("""var\s+(_[a-zA-Z0-9]{5})\s*=\s*(.*?);""", RegexOption.DOT_MATCHES_ALL)
+            .findAll(html)
+            .firstOrNull { "@" in it.groupValues[2] }
+            ?: return null
+        val stringContent = Regex("""'([^']*)'""").findAll(varMatch.groupValues[2])
+            .joinToString("") { it.groupValues[1] }
+        val bytes = mutableListOf<Byte>()
+        val codePoints = mutableListOf<Int>()
+        var sawLarge = false
+        for (part in stringContent.split("@")) {
+            if (part.isBlank()) continue
+            val decoded = try {
+                String(
+                    android.util.Base64.decode(part, android.util.Base64.DEFAULT),
+                    Charsets.ISO_8859_1
+                )
+            } catch (_: Exception) {
+                continue
+            }
+            val digits = decoded.filter { it.isDigit() }
+            if (digits.isEmpty()) continue
+            val num = try { digits.toInt() } catch (_: Exception) { continue }
+            val value = num xor key
+            if (value in 0..255) {
+                bytes.add(value.toByte()); codePoints.add(value)
+            } else if (value > 0) {
+                sawLarge = true; codePoints.add(value)
+            }
+        }
+        if (bytes.isEmpty() && codePoints.isEmpty()) return null
+        return if (!sawLarge) {
+            String(bytes.toByteArray(), Charsets.UTF_8)
+        } else {
+            buildString {
+                for (cp in codePoints) {
+                    if (cp in 0..0x10FFFF) append(String(Character.toChars(cp)))
+                }
+            }
+        }
+    }
+
+    /** AtobConfig encrypted watch page: _cfg = atob('...').split(',')
+     *  [add, mod, sub, base, hex]; payload array joined, '*'-split
+     *  base64 chunks, parseInt(part[1], base), (n - sub) XOR key. */
+    private fun decryptAtobConfig(html: String): String? {
+        val cfgB64 = Regex("""var\s+_cfg\s*=\s*atob\('([^']+)'\)\.split\(','\)""")
+            .find(html)?.groupValues?.getOrNull(1) ?: return null
+        val cfg = decodeB64ToString(cfgB64)?.split(",") ?: return null
+        if (cfg.size < 5) return null
+        val add = cfg[0].trim().toIntOrNull() ?: return null
+        val mod = cfg[1].trim().toIntOrNull() ?: return null
+        val sub = cfg[2].trim().toIntOrNull() ?: return null
+        val base = cfg[3].trim().toIntOrNull() ?: return null
+        val hex = cfg[4].trim().toIntOrNull(16) ?: return null
+        if (base !in 2..36 || mod == 0) return null
+        val key = add + (hex % mod)
+        val arrName = Regex("""var\s+_pLoad\s*=\s*_([A-Za-z0-9_]+)\.join\(''\)""")
+            .find(html)?.groupValues?.getOrNull(1) ?: return null
+        val arrBody = Regex("""var\s+_$arrName\s*=\s*\[(.*?)\];""", RegexOption.DOT_MATCHES_ALL)
+            .find(html)?.groupValues?.getOrNull(1) ?: return null
+        val payload = Regex("""'([^']*)'""").findAll(arrBody)
+            .joinToString("") { it.groupValues[1] }
+        if (payload.isBlank()) return null
+        val out = StringBuilder()
+        for (chunk in payload.split("*")) {
+            if (chunk.isBlank()) continue
+            val decoded = decodeB64ToString(chunk) ?: continue
+            val parts = decoded.split("-")
+            if (parts.size < 2) continue
+            val n = parts[1].trim().toIntOrNull(base) ?: continue
+            val cp = (n - sub) xor key
+            if (cp in 0..0x10FFFF) out.append(String(Character.toChars(cp)))
+        }
+        return out.toString().takeIf { it.isNotBlank() }
+    }
+
+    private fun decryptWatchPage(html: String): String? {
+        if (html.contains("Just a moment") || html.contains("ستوب!") ||
+            html.contains("المخرج عايز كدة") || html.length < 1000
+        ) return null
+        if (html.contains("ul") && html.contains("id=\"watch\"")) return html
+        return decryptAtobConfig(html) ?: decryptLegacy(html)
+    }
+
+    private data class WatchServer(val index: String, val postId: String, val name: String)
+
+    private fun watchServers(decryptedHtml: String): Pair<List<WatchServer>, String?> {
+        return try {
+            val doc = Jsoup.parse(decryptedHtml)
+            val servers = doc.select("ul#watch li[data-index][data-id]").mapNotNull {
+                val index = it.attr("data-index").trim()
+                val id = it.attr("data-id").trim()
+                val nm = it.text().trim()
+                if (index.isBlank() || id.isBlank()) null else WatchServer(index, id, nm)
+            }.distinctBy { it.index }
+            val embed = doc.selectFirst("ul#watch li[aria-label=embed] iframe")
+                ?.attr("src")?.trim()?.takeIf { it.isNotBlank() }
+                ?.let { if (it.startsWith("//")) "https:$it" else it }
+            servers to embed
+        } catch (_: Exception) {
+            emptyList<WatchServer>() to null
+        }
+    }
+
+    private data class DigResult(
+        val direct: List<Pair<String, String>>,
+        val embeds: List<Pair<String, String>>
+    )
+
+    private val videoUrlRegex = Regex(
+        """https?://[^\s"'<>\\)]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\)]*)?""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun looksLikeNotice(url: String): Boolean {
+        val u = url.lowercase(java.util.Locale.ROOT)
+        return u.contains("/notice") || u.contains("announcement") ||
+            u.contains("macdn.aoneroom.com")
+    }
+
+    private fun hostTag(url: String): String =
+        url.removePrefix("https://").removePrefix("http://")
+            .substringBefore("/").substringBefore("?").take(24)
+
+    private fun isDirectVideo(url: String): Boolean =
+        url.contains(".m3u8", true) || url.contains(".mp4", true)
+
+    private fun unescapeJs(s: String): String {
+        var out = s.replace("\\/", "/")
+            .replace("&quot;", "\"").replace("&#34;", "\"")
+            .replace("&#039;", "'").replace("&apos;", "'")
+            .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+        out = Regex("""\\u([0-9a-fA-F]{4})""").replace(out) {
+            it.groupValues[1].toInt(16).toChar().toString()
+        }
+        out = Regex("""\\x([0-9a-fA-F]{2})""").replace(out) {
+            it.groupValues[1].toInt(16).toChar().toString()
+        }
+        return out
+    }
+
+    /** Dean Edwards packer unpack: eval(function(p,a,c,k,e,d){...}). */
+    private fun unpackPacked(html: String): List<String> {
+        val out = mutableListOf<String>()
+        val packRe = Regex(
+            """eval\(function\(p,a,c,k,e,d\)\{.*?\}\('((?:[^'\\]|\\.)*)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'((?:[^'\\]|\\.)*)'\.split\('\|'\)""",
+            RegexOption.DOT_MATCHES_ALL
+        )
+        for (m in packRe.findAll(html)) {
+            runCatching {
+                val payload = m.groupValues[1].replace("\\'", "'").replace("\\\\", "\\")
+                val radix = m.groupValues[2].toInt()
+                val count = m.groupValues[3].toInt()
+                val words = m.groupValues[4].split("|")
+                fun encode(n: Int): String =
+                    if (n < radix) (if (n < 10) ('0'.code + n).toChar()
+                    else ('a'.code + n - 10).toChar()).toString()
+                    else encode(n / radix) + encode(n % radix)
+                var unpacked = payload
+                for (i in count - 1 downTo 0) {
+                    val word = words.getOrNull(i).orEmpty()
+                    if (word.isEmpty()) continue
+                    unpacked = unpacked.replace(
+                        Regex("""\b${Regex.escape(encode(i))}\b"""), word
+                    )
+                }
+                out += unpacked
+            }
+        }
+        return out
+    }
+
+    /** Collect iframe embed URLs + JS redirects from a page. */
+    private fun embedsOf(html: String, base: String): List<String> {
+        val out = LinkedHashSet<String>()
+        runCatching {
+            val doc = Jsoup.parse(html, base)
+            doc.select("iframe[src]").forEach {
+                val src = it.attr("abs:src").trim()
+                if (src.isNotBlank() && !src.contains("youtube.com") &&
+                    !src.contains("google.") && !src.contains("facebook.com") &&
+                    !src.contains("doubleclick") && !src.contains("googlesyndication")
+                ) out += src
+            }
+        }
+        Regex("""(?:location\.href|location\.replace|window\.location)\s*\(?\s*=?\s*["'](https?://[^"']+)["']""")
+            .findAll(html).forEach { out += unescapeJs(it.groupValues[1]) }
+        Regex("""(?:embed|iframe|player)[^"']*?["'](https?://[^"']{8,})["']""", RegexOption.IGNORE_CASE)
+            .findAll(html).forEach {
+                val u = unescapeJs(it.groupValues[1])
+                if (!u.contains("youtube.com") && !u.contains("google.")) out += u
+            }
+        return out.toList()
+    }
+
+    /** upns resolve API: /api/public/resolve?file1=<id after #>. */
+    private suspend fun upnsResolve(embedUrl: String): String? {
+        val frag = embedUrl.substringAfter('#', "").trim()
+        if (frag.isBlank()) return null
+        val host = embedUrl.removePrefix("https://").removePrefix("http://")
+            .substringBefore("/")
+        return runCatching {
+            val text = app.get(
+                "https://$host/api/public/resolve?file1=$frag",
+                headers = browserHeaders + ("Referer" to embedUrl),
+                timeout = 8
+            ).text
+            Regex(""""url"\s*:\s*"([^"]+)"""").find(text)?.groupValues?.get(1)
+                ?.let { unescapeJs(it) }?.takeIf { isDirectVideo(it) }
+        }.getOrNull()
+    }
+
+    private fun qualityOf(url: String, label: String): Int {
+        val m = Regex("""(?<!\d)(2160|1440|1080|720|480|360)(?!\d)""")
+            .find("$label $url")?.groupValues?.get(1)?.toIntOrNull()
+        return m ?: Qualities.Unknown.value
+    }
+
+    /**
+     * Dig one embed page for direct video URLs: upns resolve API,
+     * plain text scan, packed-JS unpack, then one level of nested
+     * iframes (bounded). Returns (label, url) directs + nested embeds
+     * that still need loadExtractor.
+     */
+    private suspend fun digEmbed(
+        embedUrl: String,
+        label: String,
+        deadlineMs: Long,
+        depth: Int = 0
+    ): DigResult {
+        val directs = mutableListOf<Pair<String, String>>()
+        val embeds = mutableListOf<Pair<String, String>>()
+        if (System.currentTimeMillis() > deadlineMs) return DigResult(directs, embeds)
+        if (embedUrl.contains("upns.", true) || embedUrl.contains("upnshare", true)) {
+            upnsResolve(embedUrl)?.let { directs += label to it }
+            if (directs.isNotEmpty()) return DigResult(directs, embeds)
+        }
+        val html = runCatching {
+            app.get(embedUrl, headers = browserHeaders + ("Referer" to "$mainUrl/"), timeout = 8).text
+        }.getOrNull().orEmpty()
+        if (html.isBlank()) {
+            embeds += label to embedUrl
+            return DigResult(directs, embeds)
+        }
+        val texts = mutableListOf(unescapeJs(html))
+        texts += unpackPacked(html)
+        texts += unpackPacked(texts[0])
+        for (text in texts) {
+            for (m in videoUrlRegex.findAll(text)) {
+                val u = unescapeJs(m.value)
+                if (!looksLikeNotice(u) && directs.none { it.second == u }) {
+                    directs += label to u
+                }
+            }
+            Regex("""(?:file|source|src|hls|stream)\s*[:=]\s*["']([^"']{10,})["']""", RegexOption.IGNORE_CASE)
+                .findAll(text).forEach { m ->
+                    val u = unescapeJs(m.groupValues[1])
+                    if (u.startsWith("http") && isDirectVideo(u) &&
+                        !looksLikeNotice(u) && directs.none { it.second == u }
+                    ) directs += label to u
+                }
+        }
+        if (directs.isEmpty()) {
+            val nested = embedsOf(html, embedUrl)
+                .filter { it != embedUrl && !it.contains("freex2line") }
+                .take(4)
+            if (depth == 0 && nested.isNotEmpty() &&
+                System.currentTimeMillis() < deadlineMs
+            ) {
+                for (n in nested) {
+                    val sub = digEmbed(n, label, deadlineMs, depth = 1)
+                    directs += sub.direct
+                    embeds += sub.embeds
+                    if (directs.isNotEmpty()) break
+                }
+            }
+            if (directs.isEmpty()) embeds += label to embedUrl
+        }
+        return DigResult(directs, embeds)
+    }
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val t0 = System.currentTimeMillis()
+        val trail = StringBuilder()
+        var srv = 0; var ext = 0; var dig = 0; var relay = 0; var skip = 0
+        var stage = "detail?"
+        val emitted = HashSet<String>()
+        suspend fun emit(label: String, url: String, referer: String): Boolean {
+            if (looksLikeNotice(url) || !emitted.add(url)) return false
+            callback(
+                newExtractorLink(
+                    source = "CimaNow $label",
+                    name = "CimaNow $label",
+                    url = url,
+                    type = if (url.contains(".m3u8", true)) ExtractorLinkType.M3U8
+                    else ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = referer
+                    this.quality = qualityOf(url, label)
+                    this.headers = mapOf("User-Agent" to browserUA)
+                }
+            )
+            return true
+        }
+
+        val embedQueue = mutableListOf<Pair<String, String>>()
+        try {
+            val detailHtml = if (cachedDetailUrl == data) cachedDetailText
+                else fetchSite(data, allowSolve = true)?.text
+            if (detailHtml == null || isChallengeText(detailHtml)) {
+                stage = "detail=cf"
+            } else {
+                val freex = freexLink(detailHtml)
+                val watching = freex?.let { watchingUrlFromFreex(it) }
+                if (watching == null) {
+                    stage = "freex=" + if (freex == null) "none" else "decode-fail"
+                    // Direct embeds on the detail page as last resort.
+                    embedsOf(detailHtml, data).take(4).forEach {
+                        embedQueue += hostTag(it) to it
+                    }
+                } else {
+                    stage = "watch?"
+                    var watchHtml: String? = null
+                    // Direct watching fetch (works when the session
+                    // already holds whatever the gate wants).
+                    val direct = fetchSite(watching, allowSolve = true)
+                    if (direct != null && direct.code == 200 &&
+                        !isChallengeText(direct.text) &&
+                        decryptWatchPage(direct.text) != null
+                    ) {
+                        watchHtml = direct.text
+                        stage = "watch=direct"
+                    } else if (freex != null && !isTv) {
+                        // The freex gate page: try the recoverable
+                        // solver once; on success the final URL may
+                        // carry the token.
+                        val viaFreex = runCatching {
+                            val r = app.get(
+                                freex, headers = browserHeaders,
+                                interceptor = currentKiller(), timeout = 70
+                            )
+                            r.code to r.text to r.url
+                        }.getOrNull()
+                        val finalUrl = viaFreex?.second.orEmpty()
+                        if (viaFreex != null && viaFreex.first.first == 200 &&
+                            finalUrl.contains("/watching/") &&
+                            decryptWatchPage(viaFreex.first.second) != null
+                        ) {
+                            watchHtml = viaFreex.first.second
+                            stage = "watch=freex-solved"
+                        } else {
+                            stage = "watch=gate " + when {
+                                viaFreex == null -> "freex=null"
+                                finalUrl.contains("freex2line") -> "freex-stuck"
+                                finalUrl.contains("/watching/") -> "watch-nocontent"
+                                else -> "freex-" + hostTag(finalUrl)
+                            }
+                        }
+                    } else {
+                        stage = "watch=gate tv"
+                    }
+                    if (watchHtml != null) {
+                        val decrypted = decryptWatchPage(watchHtml)
+                        if (decrypted == null) {
+                            stage = "dec=fail"
+                        } else {
+                            val (servers, defaultEmbed) = watchServers(decrypted)
+                            stage = "servers=${servers.size}"
+                            if (defaultEmbed != null) {
+                                embedQueue += hostTag(defaultEmbed) to defaultEmbed
+                            }
+                            var switchOk = 0
+                            for (server in servers) {
+                                val switchUrl = "$mainUrl/wp-content/themes/" +
+                                    "Cima%20Now%20New/core.php?action=switch" +
+                                    "&index=${server.index}&id=${server.postId}"
+                                val sw = fetchSite(switchUrl, allowSolve = true)
+                                val iframe = sw?.let {
+                                    embedsOf(it.text, switchUrl).firstOrNull()
+                                        ?: Regex("""src=["']([^"']+)["']""")
+                                            .find(it.text)?.groupValues?.get(1)
+                                            ?.let { u ->
+                                                when {
+                                                    u.startsWith("//") -> "https:$u"
+                                                    u.startsWith("http") -> u
+                                                    else -> null
+                                                }
+                                            }
+                                }
+                                if (iframe != null) {
+                                    switchOk++
+                                    val label = server.name.ifBlank { hostTag(iframe) }
+                                    if (embedQueue.none { it.second == iframe }) {
+                                        embedQueue += label to iframe
+                                    }
+                                } else {
+                                    trail.append(" sw${server.index}:")
+                                        .append(sw?.code ?: -1)
+                                }
+                            }
+                            stage = "servers=${servers.size} sw=$switchOk/${servers.size}"
+                        }
+                    }
+                }
+            }
+
+            // Dig every server embed first (proven classes first),
+            // extractor fallback, relay only if nothing else worked.
+            srv = embedQueue.size
+            val rank = { u: String ->
+                val l = u.lowercase(java.util.Locale.ROOT)
+                when {
+                    l.contains("upns") || l.contains("upnshare") -> 0
+                    l.contains("uqload") -> 1
+                    l.contains("filemoon") || l.contains("byse") ||
+                        l.contains("bysetayico") -> 2
+                    l.contains("ok.ru") -> 3
+                    l.contains("vk") -> 4
+                    else -> 5
+                }
+            }
+            val ordered = embedQueue.sortedBy { rank(it.second) }
+            val deadline = t0 + 35_000
+            val fallbackEmbeds = mutableListOf<Pair<String, String>>()
+            for ((label, embedUrl) in ordered) {
+                if (dig >= 10) { skip++; continue }
+                val result = digEmbed(embedUrl, label, deadline)
+                var any = false
+                for ((l, u) in result.direct) {
+                    if (emit(l, u, embedUrl)) { dig++; any = true }
+                }
+                trail.append(" ").append(hostTag(embedUrl)).append(":")
+                    .append(if (any) "dig" else "nodig")
+                if (!any) fallbackEmbeds += result.embeds
+            }
+            for ((label, embedUrl) in fallbackEmbeds.distinctBy { it.second }) {
+                if (ext >= 10 || System.currentTimeMillis() > deadline + 15_000) {
+                    skip++; continue
+                }
+                var got = false
+                runCatching {
+                    loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
+                        if (!looksLikeNotice(link.url) && emitted.add(link.url)) {
+                            got = true
+                            callback(link)
+                        }
+                    }
+                }
+                if (got) ext++
+                trail.append(" ").append(hostTag(embedUrl)).append(":")
+                    .append(if (got) "ext" else "noext")
+            }
+            if (dig == 0 && ext == 0) {
+                for ((label, embedUrl) in ordered.take(3)) {
+                    runCatching {
+                        val r = app.get(
+                            "https://egydead-stremio.onrender.com/relay/resolve" +
+                                "?url=" + java.net.URLEncoder.encode(embedUrl, "UTF-8") +
+                                "&ref=" + java.net.URLEncoder.encode("$mainUrl/", "UTF-8"),
+                            timeout = 20
+                        )
+                        if (r.code == 200) {
+                            val m = videoUrlRegex.find(unescapeJs(r.text))
+                            val u = m?.value
+                            if (u != null && emit("$label relay", u, embedUrl)) {
+                                relay++
+                            }
+                        }
+                    }
+                    if (relay > 0) break
+                }
+            }
+        } catch (e: Throwable) {
+            if (e.javaClass.name.endsWith("CancellationException")) throw e
+            trail.append(" EX:").append(e.javaClass.simpleName)
+        }
+        val elapsed = (System.currentTimeMillis() - t0) / 1000
+        emitDebug(callback, "srv=$srv ext=$ext dig=$dig relay=$relay skip=$skip " +
+            "t=${elapsed}s $stage h=$trail")
+        return dig > 0 || ext > 0 || relay > 0
+    }
+
+    private suspend fun emitDebug(
+        callback: (ExtractorLink) -> Unit,
+        info: String
+    ) {
+        callback(
+            newExtractorLink(
+                source = "DEBUG CimaNow v1 | $info",
+                name = "DEBUG CimaNow v1 | $info",
+                url = "https://127.0.0.1/cimanow-debug.m3u8",
+                type = ExtractorLinkType.M3U8
+            ) {
+                this.referer = "$mainUrl/"
+                this.quality = Qualities.Unknown.value
+            }
+        )
+    }
+}

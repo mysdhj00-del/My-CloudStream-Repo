@@ -18,3 +18,5 @@ cloudstream {
     tvTypes = listOf("Movie", "TvSeries", "Anime")
     language = "ar"
 }
+
+// CI retrigger after transient JitPack resolution failure (run 52658959171).

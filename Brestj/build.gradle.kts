@@ -1,4 +1,8 @@
 // Brestj CloudStream plugin module.
+// v18: site moved brstejj.hair -> brsteej.space and renamed detail
+// URLs watch1.php?vid= -> /episode/<id>/, series2.php?id= ->
+// /series/<id>/ (ids unchanged); selectors/mainUrl updated, old
+// shapes tolerated and normalized — catalog shows again.
 // v17: merge searchCore strips a trailing bare season number
 // ("Top Chef 5" -> "Top Chef") and the merge no longer stops on a
 // zero-new search page — sibling seasons (S4, VIP) merge in from
@@ -9,7 +13,7 @@
 // v15: complete episode lists (group split anchors by URL; the v13/v14
 // href dedup poisoned by info-less play anchors showed exactly 2
 // episodes per series); v14 diagnostic row removed.
-version = 17
+version = 18
 
 android {
     namespace = "com.brestj"

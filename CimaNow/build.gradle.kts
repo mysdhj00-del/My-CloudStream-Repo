@@ -12,7 +12,12 @@
 // build uses only helper constructors. Home never returns nothing:
 // bounded fetches, one bounded solve per call, cooldown on any solver
 // failure, DIAG card + diagnostic row.
-version = 1
+// v2 (2026-12-31): black screen on device; Elif per-section bounds
+// copied onto 141 sequential sections without rescaling. First-paint
+// budget: home page-1 plain-only 6 s, one deferred solve from the
+// third row per 10 min, per-section elapsed budget, circuit breaker
+// after 5 consecutive network failures (instant DIAG rows).
+version = 2
 
 android {
     namespace = "com.cimanow"

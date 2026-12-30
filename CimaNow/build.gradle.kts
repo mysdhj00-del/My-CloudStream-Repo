@@ -17,7 +17,17 @@
 // budget: home page-1 plain-only 6 s, one deferred solve from the
 // third row per 10 min, per-section elapsed budget, circuit breaker
 // after 5 consecutive network failures (instant DIAG rows).
-version = 2
+// v3 (2026-12-31): episodes/seasons not grouped under one poster for
+// any content type (series/programs/shows; films stay films). Card
+// titles are bare names (episode in spaceless الحلقةNN li, season in
+// tabs) so v2 title-marker grouping returned null and search repeated
+// posters; episode extraction missed compact جN-حN slugs (9,377 posts)
+// so hub load() collected zero and fell back to Movie (الكبير اوى ج6
+// opened as فيلم). v3 collapses series-shaped cards by stripped-title
+// key everywhere (hub URL preferred), extraction accepts spaceless /
+// compact / ordinal shapes, sibling hubs from raw anchors, series
+// load never mislabels as Movie.
+version = 3
 
 android {
     namespace = "com.cimanow"

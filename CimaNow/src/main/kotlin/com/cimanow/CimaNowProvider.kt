@@ -37,7 +37,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * CimaNow v3 (2026-12-31): cimanow.cc (سيما ناو), built to the
+ * CimaNow v4 (2026-12-31): cimanow.cc (سيما ناو), built to the
  * Brestj/MovizLand/HotCima/Elif standing spec after the third-party
  * cimanow addon crashed on the user's CloudStream 4.9.0+ with a
  * NoSuchMethodError on the Episode constructor. This build uses only
@@ -319,7 +319,7 @@ class CimaNowProvider : MainAPI() {
         for (y in 2026 downTo 2015) out += cat("برامج-تلفزيونية-$y") to "برامج تلفزيونية $y"
         out += cat("حفلات-2021") to "حفلات 2021"
         for (y in 2026 downTo 2010) out += "$mainUrl/release-year/$y/" to "إصدارات $y"
-        out += diagData to "تشخيص CimaNow v3"
+        out += diagData to "تشخيص CimaNow v4"
         return out
     }
 
@@ -471,7 +471,7 @@ class CimaNowProvider : MainAPI() {
 
     private fun hasNextPage(doc: Document, sitePage: Int): Boolean {
         val next = sitePage + 1
-        if (doc.selectFirst("a[href*=\"/page/$next/\"], a[href*=\"paged=$next\"], a.next, link[rel=next]") != null) {
+        if (doc.selectFirst("a[href*=\"/page/$next/\"], a[href*=\"&page=$next\"], a[href*=\"paged=$next\"], a.next, link[rel=next]") != null) {
             return true
         }
         return doc.select("a.page-numbers, .pagination a, nav.pagination a")
@@ -506,7 +506,7 @@ class CimaNowProvider : MainAPI() {
         val contentSections = mainPage.filter { it.data != diagData }
         val recorded = contentSections.count { diagRecords.containsKey(it.data) }
         cards += diagCard(
-            "تشخيص CimaNow v3 | جلسة | records=$recorded/${contentSections.size} | " +
+            "تشخيص CimaNow v4 | جلسة | records=$recorded/${contentSections.size} | " +
                 "dev=${if (isTv) "TV" else "PH"} | cookie=${if (hasPersistedCookie()) "yes" else "no"} | " +
                 "cooldown=${cooldownRemainingSec()}s | solves=${solveAttemptCount()} | " +
                 "firstRow=${if (firstRowElapsedMs < 0) "?" else "${firstRowElapsedMs / 1000}s"} | " +
@@ -561,7 +561,7 @@ class CimaNowProvider : MainAPI() {
             )
             if (callIndex == 1) firstRowElapsedMs = System.currentTimeMillis() - t0
             val diag = buildCard(
-                "تشخيص CimaNow v3 | ${request.name} | circuit-open | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص CimaNow v4 | ${request.name} | circuit-open | dev=${if (isTv) "TV" else "PH"}",
                 "$mainUrl/home/", null, null, false
             )
             return newHomePageResponse(request.name, listOf(diag), false)
@@ -642,7 +642,7 @@ class CimaNowProvider : MainAPI() {
         }
         if (fresh.isEmpty() && page <= 1) {
             val diag = buildCard(
-                "تشخيص CimaNow v3 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص CimaNow v4 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
                 "$mainUrl/home/", null, null, false
             )
             return newHomePageResponse(request.name, listOf(diag), false)
@@ -658,7 +658,7 @@ class CimaNowProvider : MainAPI() {
             return emptyList<SearchResponse>().toNewSearchResponseList(false)
         }
         val q = java.net.URLEncoder.encode(query.trim(), "UTF-8")
-        val url = "$mainUrl/?s=$q" + if (page > 1) "&paged=$page" else ""
+        val url = "$mainUrl/?s=$q" + if (page > 1) "&page=$page" else ""
         val fetch = fetchSite(url, allowSolve = !isTv)
             ?: return emptyList<SearchResponse>().toNewSearchResponseList(false)
         if (fetch.code != 200 || isChallengeText(fetch.text)) {
@@ -750,7 +750,7 @@ class CimaNowProvider : MainAPI() {
             val contentSections = mainPage.filter { it.data != diagData }
             val plotText = if (index < 0) {
                 val recorded = contentSections.count { diagRecords.containsKey(it.data) }
-                "تشخيص CimaNow v3 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
+                "تشخيص CimaNow v4 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\ncookie=${if (hasPersistedCookie()) "yes" else "no"}\n" +
                     "cooldown=${cooldownRemainingSec()}s\nsolves=${solveAttemptCount()}\n" +
                     "mainUrl=$mainUrl"
@@ -760,18 +760,18 @@ class CimaNowProvider : MainAPI() {
                 if (section == null || rec == null) {
                     "pending | no fetch recorded | ${section?.name ?: "?"}"
                 } else {
-                    "تشخيص CimaNow v3 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
+                    "تشخيص CimaNow v4 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
                         "parsed=${rec.parsed}\nfresh=${rec.fresh}\nstate=${rec.state}\n" +
                         "via=${rec.via}\ntitle=${rec.title}\nerror=${rec.error}\n" +
                         "elapsed=${rec.elapsedMs}ms\nurl=${section.data}"
                 }
             }
-            return diagLoadPage(url, "تشخيص CimaNow v3", plotText)
+            return diagLoadPage(url, "تشخيص CimaNow v4", plotText)
         }
         val fetch = fetchSite(url, allowSolve = true)
         if (fetch == null || fetch.code != 200 || isChallengeText(fetch.text)) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v3 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v4 | تعذر فتح التفاصيل",
                 "code=${fetch?.code ?: -1}\nvia=${fetch?.via ?: "null"}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
@@ -786,7 +786,7 @@ class CimaNowProvider : MainAPI() {
             title.contains("عندما يكون للمشاهدة")
         ) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v3 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v4 | تعذر فتح التفاصيل",
                 "no title (landing fallback?)\ndev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
         }
@@ -879,8 +879,16 @@ class CimaNowProvider : MainAPI() {
             category.contains("برامج") || title.contains("الحلقة")
 
         // Sibling merge via search: other season hubs (ج1/ج2) and
-        // episode posts the hub strip may not list. Bounded pages,
-        // no zero-new early stop (Brestj v17 lesson).
+        // episode posts the hub strip may not list. The site pager
+        // uses &page=N; &paged=N returns the landing fallback with
+        // zero cards (proven live 2026-12-31), which silently ended
+        // the v3 merge after page 1 (الكبير اوي: season 8 eps 13-30
+        // only, other seasons missing). 18 cards/page, so bound 16
+        // pages (288 cards) under a 75 s deadline; no zero-new early
+        // stop (Brestj v17 lesson); landing fallback ends the merge.
+        // Solve only on the first merge page: a solved clearance
+        // persists as a cookie for the rest, and one failed solve
+        // must not burn per page.
         if (looksSeries) {
             var searchCore = core.removePrefix("مسلسل").removePrefix("برنامج")
                 .removePrefix("انمي").trim()
@@ -906,12 +914,18 @@ class CimaNowProvider : MainAPI() {
                     }
                 }
                 scanHubAnchors(doc)
-                for (page in 1..8) {
+                val mergeDeadlineMs = System.currentTimeMillis() + 75_000
+                for (page in 1..16) {
+                    if (page > 1 && System.currentTimeMillis() > mergeDeadlineMs) break
                     val searchUrl = "$mainUrl/?s=" +
                         java.net.URLEncoder.encode(searchCore, "UTF-8") +
-                        if (page > 1) "&paged=$page" else ""
-                    val searchFetch = fetchSite(searchUrl, allowSolve = !isTv) ?: break
+                        if (page > 1) "&page=$page" else ""
+                    val searchFetch = fetchSite(
+                        searchUrl, allowSolve = !isTv && page == 1,
+                        plainTimeoutSec = 6L
+                    ) ?: break
                     if (searchFetch.code != 200 || isChallengeText(searchFetch.text)) break
+                    if (searchFetch.text.contains("عندما يكون للمشاهدة")) break
                     val searchDoc = Jsoup.parse(searchFetch.text, searchUrl)
                     // Episode cards straight from search results.
                     collectEpisodes(searchDoc, null)
@@ -919,7 +933,10 @@ class CimaNowProvider : MainAPI() {
                     if (!hasNextPage(searchDoc, page)) break
                 }
                 for (hubUrl in siblingHubs.take(8)) {
-                    val hubFetch = fetchSite(hubUrl, allowSolve = !isTv) ?: continue
+                    if (System.currentTimeMillis() > mergeDeadlineMs) break
+                    val hubFetch = fetchSite(
+                        hubUrl, allowSolve = false, plainTimeoutSec = 6L
+                    ) ?: continue
                     if (hubFetch.code != 200 || isChallengeText(hubFetch.text)) continue
                     val hubDoc = Jsoup.parse(hubFetch.text, hubUrl)
                     val hubTitle = cleanTitle(
@@ -960,7 +977,12 @@ class CimaNowProvider : MainAPI() {
                 if (isAnimeTitle(title)) TvType.Anime else TvType.TvSeries,
                 episodes
             ) {
-                posterUrl = poster; this.plot = plot; this.year = year
+                posterUrl = poster
+                this.plot = "الحلقات المجمعة: ${episodes.size} | المواسم: " +
+                    episodes.mapNotNull { it.season }.distinct().sorted()
+                        .joinToString("، ") +
+                    (plot?.let { "\n$it" } ?: "")
+                this.year = year
                 this.recommendations = recommendations
                 trailers = trailerFor(displayTitle, isSeries = true, siteTrailer = siteTrailer)
             }
@@ -974,7 +996,7 @@ class CimaNowProvider : MainAPI() {
                 episodes
             ) {
                 posterUrl = poster; this.year = year
-                this.plot = "تشخيص CimaNow v3 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
+                this.plot = "تشخيص CimaNow v4 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
                     (plot?.let { "\n$it" } ?: "")
                 this.recommendations = recommendations
                 trailers = trailerFor(displayTitle, isSeries = true, siteTrailer = siteTrailer)
@@ -1674,8 +1696,8 @@ class CimaNowProvider : MainAPI() {
     ) {
         callback(
             newExtractorLink(
-                source = "DEBUG CimaNow v3 | $info",
-                name = "DEBUG CimaNow v3 | $info",
+                source = "DEBUG CimaNow v4 | $info",
+                name = "DEBUG CimaNow v4 | $info",
                 url = "https://127.0.0.1/cimanow-debug.m3u8",
                 type = ExtractorLinkType.M3U8
             ) {

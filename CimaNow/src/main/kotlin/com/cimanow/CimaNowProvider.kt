@@ -37,7 +37,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * CimaNow v2 (2026-12-31): cimanow.cc (سيما ناو), built to the
+ * CimaNow v3 (2026-12-31): cimanow.cc (سيما ناو), built to the
  * Brestj/MovizLand/HotCima/Elif standing spec after the third-party
  * cimanow addon crashed on the user's CloudStream 4.9.0+ with a
  * NoSuchMethodError on the Episode constructor. This build uses only
@@ -90,6 +90,31 @@ import org.jsoup.nodes.Element
  * budget, and a circuit breaker (5 consecutive network failures ->
  * remaining rows instant DIAG) so a challenged/blackhole network
  * still paints visible rows within seconds.
+ *
+ * v3 (2026-12-31): episodes/seasons not grouped under one poster for
+ * ANY content type (series, programs, shows; films stay films).
+ * Proven mechanism from fixture + crawler + sitemap census (49,900
+ * posts, 2,210 hubs): card titles are the BARE series name (episode
+ * number lives in li[aria-label=episode] as spaceless الحلقةNN,
+ * season/variant in tabs), so the v2 title-marker core returned null
+ * and search/recommendations repeated one poster per episode (search
+ * الكبير اوى: 93 raw cards). Worse, episode-number extraction required
+ * الحلقة + space in text or الحلقة-N in the slug, but 9,377 episode
+ * posts use compact جN-حN slugs (all of الكبير اوي ج6/ج7/ج8, بيت بابا
+ * ج2, سندس ج2/ج3, Beast Games) — collection found zero episodes and
+ * load() on the hub fell back to a Movie (his screenshot: مسلسل
+ * الكبير اوى ج6 opened as فيلم). v3: parseCards collapses every
+ * series-shaped card (episode li / hub URL / series category) by
+ * stripped-title key on every surface, preferring the hub URL as the
+ * poster target; episode extraction accepts spaceless الحلقةNN,
+ * compact -حN slugs and ordinal words; season also from slug جN;
+ * sibling hubs discovered from raw anchors (hub season tabs + search
+ * pages), never from collapsed cards; a series-shaped load with zero
+ * collected episodes returns a TvSeries with a diagnostic plot note,
+ * never a mislabeled Movie. Simulated: الكبير اوي 90 episodes
+ * {6:30, 7:30, 8:30} one poster, بيت بابا 49 {1:25, 2:24}, سندس 80
+ * {1:30, 2:25, 3:25}, Beast Games (program) 30 {1:10, 2:10, 3:10},
+ * عروق الملح 6 S1, films stay Movie.
  */
 class CimaNowProvider : MainAPI() {
     override var mainUrl = "https://cimanow.cc"
@@ -294,7 +319,7 @@ class CimaNowProvider : MainAPI() {
         for (y in 2026 downTo 2015) out += cat("برامج-تلفزيونية-$y") to "برامج تلفزيونية $y"
         out += cat("حفلات-2021") to "حفلات 2021"
         for (y in 2026 downTo 2010) out += "$mainUrl/release-year/$y/" to "إصدارات $y"
-        out += diagData to "تشخيص CimaNow v2"
+        out += diagData to "تشخيص CimaNow v3"
         return out
     }
 
@@ -327,10 +352,30 @@ class CimaNowProvider : MainAPI() {
         .replace("ة", "ه").replace("ى", "ي").replace("إ", "ا")
         .replace("أ", "ا").replace("آ", "ا")
 
-    private fun buildCard(title: String, href: String, poster: String?, year: Int?, isSeries: Boolean): SearchResponse {
+    /** Bare series name for one-poster grouping. Card titles on this
+     *  site carry no episode/season markers (those live in the episode
+     *  li and tabs), so grouping keys off the stripped title itself:
+     *  type prefix, episode/season/part suffixes, variant and year
+     *  removed for the KEY only. Applies to series, programs and
+     *  shows alike; films never pass through here. */
+    private fun stripSeriesTitle(title: String): String {
+        var s = cleanTitle(title)
+        s = s.replace(Regex("""^(مسلسل|برنامج|انمي|أنمي|فيلم)\s+"""), "")
+        s = s.replace(Regex("""\s*الحلقة\s*.*$"""), "")
+        s = s.replace(Regex("""\s*الموسم\s+.*$"""), "")
+        s = s.replace(Regex("""\s+ج\d{1,2}(\s+(مترجمة|مترجم|مدبلجة|مدبلج))?\s*$""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""\s+(مترجمة|مترجم|مدبلجة|مدبلج|VIP|HD)\s*$""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""\s+(19|20)\d{2}\s*$"""), "")
+        return s.trim()
+    }
+
+    private fun buildCard(
+        title: String, href: String, poster: String?, year: Int?,
+        isSeries: Boolean, animeHint: Boolean = isAnimeTitle(title)
+    ): SearchResponse {
         val y = year ?: Regex("""(19|20)\d{2}""").find(title)?.value?.toIntOrNull()
         return when {
-            isAnimeTitle(title) -> newAnimeSearchResponse(title, href, TvType.Anime) {
+            animeHint -> newAnimeSearchResponse(title, href, TvType.Anime) {
                 posterUrl = poster; this.year = y
             }
             isSeries -> newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
@@ -353,7 +398,12 @@ class CimaNowProvider : MainAPI() {
 
     /** Grid cards (div.owl-body > a). The featured slider repeats on
      *  every page and is never parsed. Layered fallbacks, first
-     *  nonempty shape wins; one poster per series by core key. */
+     *  nonempty shape wins. Every series-shaped card (episode li, hub
+     *  URL, series/program category) collapses to ONE poster per
+     *  series/program/show by stripped-title key on every surface
+     *  (home, search, recommendations); the hub URL is preferred as
+     *  the poster target so load() starts from a season hub and
+     *  merges sibling parts. Films are never collapsed. */
     private fun parseCards(doc: Document): List<SearchResponse> {
         var anchors = doc.select("div.owl-body > a[href]")
         if (anchors.isEmpty()) anchors = doc.select("a[href]:has(> ul li[aria-label=title]), a[href]:has(li[aria-label=title])")
@@ -362,7 +412,11 @@ class CimaNowProvider : MainAPI() {
                 it.selectFirst("img") != null
             }.let { org.jsoup.select.Elements(it) }
         }
-        val byUrl = LinkedHashMap<String, SearchResponse>()
+        class Raw(
+            val title: String, val href: String, val poster: String?,
+            val year: Int?, val isSeries: Boolean
+        )
+        val byUrl = LinkedHashMap<String, Raw>()
         for (a in anchors) {
             runCatching {
                 val href = fixUrl(a.attr("href")).trim()
@@ -384,21 +438,33 @@ class CimaNowProvider : MainAPI() {
                     category.contains("رمضان") || title.contains("الحلقة")
                 val poster = posterFrom(a.selectFirst("img.lazy[data-src]"))
                     ?: posterFrom(a.selectFirst("img"))
-                byUrl.putIfAbsent(href, buildCard(title, href, poster, year, isSeries))
+                byUrl.putIfAbsent(href, Raw(title, href, poster, year, isSeries))
             }
         }
         val out = mutableListOf<SearchResponse>()
-        val seenSeries = HashSet<String>()
-        for (item in byUrl.values) {
-            val core = seriesCore(item.name)
-            if (core == null) { out += item; continue }
-            if (!seenSeries.add(normKey(core))) continue
-            // Episode-shaped card: show the series poster once, under
-            // the core name; load() merges the full episode list.
-            val isEpCard = item.name.contains("الحلقة")
-            out += if (isEpCard) {
-                buildCard(core, item.url, item.posterUrl, null, true)
-            } else item
+        val posterIndexByKey = HashMap<String, Int>()
+        for (raw in byUrl.values) {
+            if (!raw.isSeries) {
+                out += buildCard(raw.title, raw.href, raw.poster, raw.year, false)
+                continue
+            }
+            val core = stripSeriesTitle(raw.title).ifBlank { raw.title }
+            val key = normKey(core)
+            val existing = posterIndexByKey[key]
+            if (existing == null) {
+                posterIndexByKey[key] = out.size
+                out += buildCard(
+                    core, raw.href, raw.poster, raw.year, true,
+                    animeHint = isAnimeTitle(raw.title)
+                )
+            } else if (raw.href.contains("/selary/") &&
+                !out[existing].url.contains("/selary/")
+            ) {
+                out[existing] = buildCard(
+                    core, raw.href, raw.poster ?: out[existing].posterUrl,
+                    raw.year, true, animeHint = isAnimeTitle(raw.title)
+                )
+            }
         }
         return out
     }
@@ -440,7 +506,7 @@ class CimaNowProvider : MainAPI() {
         val contentSections = mainPage.filter { it.data != diagData }
         val recorded = contentSections.count { diagRecords.containsKey(it.data) }
         cards += diagCard(
-            "تشخيص CimaNow v2 | جلسة | records=$recorded/${contentSections.size} | " +
+            "تشخيص CimaNow v3 | جلسة | records=$recorded/${contentSections.size} | " +
                 "dev=${if (isTv) "TV" else "PH"} | cookie=${if (hasPersistedCookie()) "yes" else "no"} | " +
                 "cooldown=${cooldownRemainingSec()}s | solves=${solveAttemptCount()} | " +
                 "firstRow=${if (firstRowElapsedMs < 0) "?" else "${firstRowElapsedMs / 1000}s"} | " +
@@ -495,7 +561,7 @@ class CimaNowProvider : MainAPI() {
             )
             if (callIndex == 1) firstRowElapsedMs = System.currentTimeMillis() - t0
             val diag = buildCard(
-                "تشخيص CimaNow v2 | ${request.name} | circuit-open | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص CimaNow v3 | ${request.name} | circuit-open | dev=${if (isTv) "TV" else "PH"}",
                 "$mainUrl/home/", null, null, false
             )
             return newHomePageResponse(request.name, listOf(diag), false)
@@ -532,7 +598,7 @@ class CimaNowProvider : MainAPI() {
                 parsedTotal += cards.size
                 var freshHere = 0
                 for (card in cards) {
-                    val core = seriesCore(card.name) ?: card.name
+                    val core = stripSeriesTitle(card.name).ifBlank { card.name }
                     if (!state.seen.add(card.url)) continue
                     if ((card.type == TvType.TvSeries || card.type == TvType.Anime) &&
                         !state.seenSeries.add(normKey(core))
@@ -576,7 +642,7 @@ class CimaNowProvider : MainAPI() {
         }
         if (fresh.isEmpty() && page <= 1) {
             val diag = buildCard(
-                "تشخيص CimaNow v2 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص CimaNow v3 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
                 "$mainUrl/home/", null, null, false
             )
             return newHomePageResponse(request.name, listOf(diag), false)
@@ -628,6 +694,46 @@ class CimaNowProvider : MainAPI() {
         else -> ""
     }
 
+    /** Episode ordinal words (longest first so عشر compounds win over
+     *  their single-word prefixes). 751 census posts carry the
+     *  ordinal only, with no digits anywhere. */
+    private val episodeOrdinals = listOf(
+        "الحادية والعشرون" to 21, "الثانية والعشرون" to 22,
+        "الثالثة والعشرون" to 23, "الرابعة والعشرون" to 24,
+        "الخامسة والعشرون" to 25, "السادسة والعشرون" to 26,
+        "السابعة والعشرون" to 27, "الثامنة والعشرون" to 28,
+        "التاسعة والعشرون" to 29, "الحادية عشر" to 11,
+        "الثانية عشر" to 12, "الثالثة عشر" to 13, "الرابعة عشر" to 14,
+        "الخامسة عشر" to 15, "السادسة عشر" to 16, "السابعة عشر" to 17,
+        "الثامنة عشر" to 18, "التاسعة عشر" to 19, "العشرون" to 20,
+        "الثلاثون" to 30, "الاولي" to 1, "الأولى" to 1, "الاولى" to 1,
+        "الثانية" to 2, "الثالثة" to 3, "الرابعة" to 4, "الخامسة" to 5,
+        "السادسة" to 6, "السابعة" to 7, "الثامنة" to 8, "التاسعة" to 9,
+        "العاشرة" to 10
+    )
+
+    /** Episode number from every shape the site uses: spaceless
+     *  الحلقةNN in card text (li episode is <em>الحلقة</em>NN),
+     *  الحلقة-N slugs, compact جN-حN slugs (9,377 census posts), and
+     *  ordinal-only titles/slugs. v2 required الحلقة + space or
+     *  الحلقة-N and collected zero for compact-slug series. */
+    private fun episodeNumOf(text: String, slug: String): Int? {
+        Regex("""الحلقة\s*(\d{1,4})""").find(text)
+            ?.let { return it.groupValues[1].toIntOrNull() }
+        Regex("""الحلقة-(\d{1,4})""").find(slug)
+            ?.let { return it.groupValues[1].toIntOrNull() }
+        Regex("""-ح(\d{1,4})(?:-|$)""").find(slug)
+            ?.let { return it.groupValues[1].toIntOrNull() }
+        val flat = text + " " + slug.replace("-", " ")
+        for ((word, num) in episodeOrdinals) {
+            if (flat.contains("الحلقة $word")) return num
+        }
+        return null
+    }
+
+    private fun seasonFromSlug(slug: String): Int? =
+        Regex("""-ج(\d{1,2})-ح\d+""").find(slug)?.groupValues?.get(1)?.toIntOrNull()
+
     private var cachedDetailUrl: String? = null
     private var cachedDetailText: String? = null
 
@@ -644,7 +750,7 @@ class CimaNowProvider : MainAPI() {
             val contentSections = mainPage.filter { it.data != diagData }
             val plotText = if (index < 0) {
                 val recorded = contentSections.count { diagRecords.containsKey(it.data) }
-                "تشخيص CimaNow v2 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
+                "تشخيص CimaNow v3 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\ncookie=${if (hasPersistedCookie()) "yes" else "no"}\n" +
                     "cooldown=${cooldownRemainingSec()}s\nsolves=${solveAttemptCount()}\n" +
                     "mainUrl=$mainUrl"
@@ -654,18 +760,18 @@ class CimaNowProvider : MainAPI() {
                 if (section == null || rec == null) {
                     "pending | no fetch recorded | ${section?.name ?: "?"}"
                 } else {
-                    "تشخيص CimaNow v2 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
+                    "تشخيص CimaNow v3 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
                         "parsed=${rec.parsed}\nfresh=${rec.fresh}\nstate=${rec.state}\n" +
                         "via=${rec.via}\ntitle=${rec.title}\nerror=${rec.error}\n" +
                         "elapsed=${rec.elapsedMs}ms\nurl=${section.data}"
                 }
             }
-            return diagLoadPage(url, "تشخيص CimaNow v2", plotText)
+            return diagLoadPage(url, "تشخيص CimaNow v3", plotText)
         }
         val fetch = fetchSite(url, allowSolve = true)
         if (fetch == null || fetch.code != 200 || isChallengeText(fetch.text)) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v2 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v3 | تعذر فتح التفاصيل",
                 "code=${fetch?.code ?: -1}\nvia=${fetch?.via ?: "null"}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
@@ -680,7 +786,7 @@ class CimaNowProvider : MainAPI() {
             title.contains("عندما يكون للمشاهدة")
         ) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v2 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v3 | تعذر فتح التفاصيل",
                 "no title (landing fallback?)\ndev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
         }
@@ -712,18 +818,22 @@ class CimaNowProvider : MainAPI() {
             collected += Collected(season, ep, variant, epTitle, href)
         }
 
-        /** Episode anchors on a hub/detail page, grouped by URL with
-         *  the most informative variant winning (Brestj lesson: an
-         *  info-less anchor must never poison the seen set). */
-        fun collectEpisodes(d: Document, hubSeason: Int?, requireCore: Boolean) {
-            val scoped = d.select(
+        /** Episode anchors on a hub/detail/search page, grouped by URL
+         *  with the most informative variant winning (Brestj lesson: an
+         *  info-less anchor must never poison the seen set). All
+         *  anchors are scanned; an anchor counts when it carries an
+         *  episode number AND (it sits in the episodes-list scope OR
+         *  its text/slug matches this series core), so related-series
+         *  cards never pollute the list and a scoped widget can never
+         *  starve collection (the v2 scoped trap). */
+        fun collectEpisodes(d: Document, hubSeason: Int?) {
+            val scopedHrefs = d.select(
                 "div.episodes-list a[href], ul.episodes a[href], div.season-episode a[href], " +
                     ".episode-item a[href], div.episode a[href]"
-            )
-            val anchors = if (scoped.isNotEmpty()) scoped else d.select("a[href]")
+            ).map { fixUrl(it.attr("href")).trim() }.toHashSet()
             var trackedSeason: Int? = hubSeason
             val byUrl = LinkedHashMap<String, MutableList<Triple<Int?, Int?, String>>>()
-            for (el in anchors) {
+            for (el in d.select("a[href]")) {
                 val href = fixUrl(el.attr("href")).trim()
                 if (href.isBlank() || href.contains("/selary/") ||
                     href.contains("/category/") || href.contains("freex2line") ||
@@ -736,18 +846,19 @@ class CimaNowProvider : MainAPI() {
                 val slug = try {
                     java.net.URLDecoder.decode(href, "UTF-8")
                 } catch (_: Exception) { href }
-                val epNum = Regex("""الحلقة\s+(\d{1,4})""").find(text)?.groupValues?.get(1)?.toIntOrNull()
-                    ?: Regex("""الحلقة-(\d{1,4})""").find(slug)?.groupValues?.get(1)?.toIntOrNull()
+                val epNum = episodeNumOf(text, slug)
                 if (epNum == null) {
                     // Season tab headings carry no episode number.
                     if (text.contains("الموسم")) seasonOfOrNull(text)?.let { trackedSeason = it }
                     continue
                 }
-                if (requireCore && coreKey.length >= 3 &&
+                if (href !in scopedHrefs && coreKey.length >= 3 &&
                     !normKey(text).contains(coreKey) && !normKey(slug).contains(coreKey)
                 ) continue
-                val season = seasonOfOrNull(text) ?: trackedSeason ?: hubSeason ?: 1
-                byUrl.getOrPut(href) { mutableListOf() } += Triple(epNum, season, text)
+                val season = seasonOfOrNull(text) ?: seasonFromSlug(slug)
+                    ?: trackedSeason ?: hubSeason ?: 1
+                byUrl.getOrPut(href) { mutableListOf() } +=
+                    Triple(epNum, season, text + " " + slug)
             }
             for ((href, variants) in byUrl) {
                 val best = variants.maxByOrNull { it.third.length } ?: continue
@@ -756,10 +867,16 @@ class CimaNowProvider : MainAPI() {
         }
 
         val hubSeason = seasonOfOrNull(title)
-        collectEpisodes(doc, hubSeason, requireCore = false)
+        collectEpisodes(doc, hubSeason)
         val looksSeries = isHub || collected.isNotEmpty() ||
             category.contains("مسلسل") || category.contains("برامج") ||
             title.contains("الحلقة") || doc.text().contains("الحلقات")
+        // Strong series shape: a hub, a series/program category, or an
+        // episode title. Such a load must never fall back to a Movie
+        // label even when collection finds nothing (v2 screenshot:
+        // مسلسل الكبير اوى ج6 opened as فيلم).
+        val seriesShaped = isHub || category.contains("مسلسل") ||
+            category.contains("برامج") || title.contains("الحلقة")
 
         // Sibling merge via search: other season hubs (ج1/ج2) and
         // episode posts the hub strip may not list. Bounded pages,
@@ -772,6 +889,23 @@ class CimaNowProvider : MainAPI() {
                 .replace(Regex("""\s+(19|20)\d{2}\s*$"""), "").trim()
             if (searchCore.length >= 3) {
                 val siblingHubs = LinkedHashSet<String>()
+                // Sibling part hubs (ج1/ج2/...) from RAW anchors: hub
+                // season tabs on this page plus search result cards.
+                // Never from parseCards — v3 collapses those to one
+                // poster, which would hide the other parts.
+                fun scanHubAnchors(d: Document) {
+                    for (el in d.select("a[href*=\"/selary/\"]")) {
+                        val href = fixUrl(el.attr("href")).trim()
+                        if (href.isBlank() || href == url) continue
+                        val slug = try {
+                            java.net.URLDecoder.decode(href, "UTF-8")
+                        } catch (_: Exception) { href }
+                        if (coreKey.length >= 3 && normKey(slug).contains(coreKey)) {
+                            siblingHubs += href
+                        }
+                    }
+                }
+                scanHubAnchors(doc)
                 for (page in 1..8) {
                     val searchUrl = "$mainUrl/?s=" +
                         java.net.URLEncoder.encode(searchCore, "UTF-8") +
@@ -780,15 +914,11 @@ class CimaNowProvider : MainAPI() {
                     if (searchFetch.code != 200 || isChallengeText(searchFetch.text)) break
                     val searchDoc = Jsoup.parse(searchFetch.text, searchUrl)
                     // Episode cards straight from search results.
-                    collectEpisodes(searchDoc, null, requireCore = true)
-                    for (card in parseCards(searchDoc)) {
-                        if (card.url.contains("/selary/") && card.url != url &&
-                            normKey(seriesCore(card.name) ?: card.name).contains(coreKey)
-                        ) siblingHubs += card.url
-                    }
+                    collectEpisodes(searchDoc, null)
+                    scanHubAnchors(searchDoc)
                     if (!hasNextPage(searchDoc, page)) break
                 }
-                for (hubUrl in siblingHubs.take(4)) {
+                for (hubUrl in siblingHubs.take(8)) {
                     val hubFetch = fetchSite(hubUrl, allowSolve = !isTv) ?: continue
                     if (hubFetch.code != 200 || isChallengeText(hubFetch.text)) continue
                     val hubDoc = Jsoup.parse(hubFetch.text, hubUrl)
@@ -796,7 +926,7 @@ class CimaNowProvider : MainAPI() {
                         hubDoc.selectFirst("meta[property=\"og:title\"]")?.attr("content")
                             ?: hubDoc.title()
                     )
-                    collectEpisodes(hubDoc, seasonOfOrNull(hubTitle), requireCore = true)
+                    collectEpisodes(hubDoc, seasonOfOrNull(hubTitle))
                 }
             }
         }
@@ -817,9 +947,12 @@ class CimaNowProvider : MainAPI() {
         }.sortedWith(compareBy({ it.season ?: 1 }, { it.episode ?: 0 }))
 
         val recommendations = parseCards(doc)
-            .filter { it.url != url && normKey(seriesCore(it.name) ?: it.name) != normKey(core) }
+            .filter {
+                it.url != url &&
+                    normKey(stripSeriesTitle(it.name)) != normKey(stripSeriesTitle(core))
+            }
             .take(20)
-        val displayTitle = if (episodes.isNotEmpty()) core else title
+        val displayTitle = if (episodes.isNotEmpty() || seriesShaped) core else title
         val siteTrailer = doc.selectFirst("iframe[src*=\"youtube.com/embed/\"]")?.attr("src")
         return if (episodes.isNotEmpty() && looksSeries) {
             newTvSeriesLoadResponse(
@@ -828,6 +961,21 @@ class CimaNowProvider : MainAPI() {
                 episodes
             ) {
                 posterUrl = poster; this.plot = plot; this.year = year
+                this.recommendations = recommendations
+                trailers = trailerFor(displayTitle, isSeries = true, siteTrailer = siteTrailer)
+            }
+        } else if (seriesShaped) {
+            // Series/program hub whose episodes could not be collected
+            // (challenge or markup variant): keep the correct type and
+            // name the failure, never mislabel it a Movie.
+            newTvSeriesLoadResponse(
+                displayTitle, url,
+                if (isAnimeTitle(title)) TvType.Anime else TvType.TvSeries,
+                episodes
+            ) {
+                posterUrl = poster; this.year = year
+                this.plot = "تشخيص CimaNow v3 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
+                    (plot?.let { "\n$it" } ?: "")
                 this.recommendations = recommendations
                 trailers = trailerFor(displayTitle, isSeries = true, siteTrailer = siteTrailer)
             }
@@ -1526,8 +1674,8 @@ class CimaNowProvider : MainAPI() {
     ) {
         callback(
             newExtractorLink(
-                source = "DEBUG CimaNow v2 | $info",
-                name = "DEBUG CimaNow v2 | $info",
+                source = "DEBUG CimaNow v3 | $info",
+                name = "DEBUG CimaNow v3 | $info",
                 url = "https://127.0.0.1/cimanow-debug.m3u8",
                 type = ExtractorLinkType.M3U8
             ) {

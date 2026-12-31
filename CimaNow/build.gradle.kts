@@ -109,7 +109,12 @@
 // v13 (2026-12-31): panel consensus — home feed-first +
 // local cache, killer/SOCKS5/permanent overlay deleted,
 // visible WebView session only on title tap.
-version = 13
+// v14 (2026-12-31): Mohamed chose fixing ours. Audit defects
+// fixed: dead killer/proxy code actually deleted, visible
+// full-screen harvest (v13 alpha-0 could never be passed),
+// session-first direct, home real-poster upgrade with session,
+// fresh feed cache first, PNG title card, site-scoped cookies.
+version = 14
 
 android {
     namespace = "com.cimanow"

@@ -35,7 +35,13 @@
 // merge + search, bound 16 pages under a 75 s deadline, solve only
 // on merge page 1, landing fallback ends merge, plot names collected
 // episode count + seasons.
-version = 4
+// v5 (2026-12-31): complete but slow; rebuild to Brestj lightness:
+// hub-first collection with expected-count early exit, parallel
+// search-merge/sibling-hub/switch/dig fetches (bounded executor +
+// raw HttpURLConnection), merge deadline 30 s, session caches
+// (page text 5 min, collected series 30 min), home fetch-ahead
+// capped, trailer fetch capped. Completeness/grouping unchanged.
+version = 5
 
 android {
     namespace = "com.cimanow"

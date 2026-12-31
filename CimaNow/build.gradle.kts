@@ -63,7 +63,15 @@
 // reuse + plain cookie jar, breaker removed (every row can recover,
 // reset on success, no negative caching), fetch-ahead only on
 // all-duplicate pages, DIAG cards open their own record.
-version = 7
+// v8 (2026-12-31): v7 verdict «نفس الوضع» on device; Mohamed ordered
+// the home lightened to أحدث الإضافات, الأكثر مشاهدة, الأفلام الأجنبية,
+// الأفلام العربية, التركية المدبلجة عربي (year shelves 2021-2017 as
+// presented; no single category in census), أقسام رمضان 2026-2017,
+// diagnostic row last — 19 content rows. Stronger per-row recovery:
+// solve from row 1 on phone, killer-first once plain is proven
+// landing/challenged in the session, 45 s solve cap, 60 s failure
+// cooldown, longer per-row budget.
+version = 8
 
 android {
     namespace = "com.cimanow"

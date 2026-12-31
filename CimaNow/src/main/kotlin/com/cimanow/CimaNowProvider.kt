@@ -38,7 +38,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * CimaNow v7 (2026-12-31): cimanow.cc (سيما ناو), built to the
+ * CimaNow v8 (2026-12-31): cimanow.cc (سيما ناو), built to the
  * Brestj/MovizLand/HotCima/Elif standing spec after the third-party
  * cimanow addon crashed on the user's CloudStream 4.9.0+ with a
  * NoSuchMethodError on the Episode constructor. This build uses only
@@ -186,6 +186,23 @@ import org.jsoup.nodes.Element
  * when a page parsed cards but all were duplicates (fewer
  * requests, panel consensus); section DIAG cards open their own
  * record. Sections stay 141.
+ *
+ * v8 (2026-12-31): Mohamed verdict on v7 «نفس الوضع» (rows still
+ * diagnostic on his phone), then ordered the home lightened:
+ * «خفف الأقسام اجعل أقسام المضافة حديثة والأكثر مشاهدة والأفلام
+ * الأجنبية والتركية المدبلج عربي واقسام رمضان» + «والأفلام عربية».
+ * This reverses the all-sections spec FOR CimaNow by his word.
+ * Home is now ONLY: أحدث الإضافات, الأكثر مشاهدة, أفلام أجنبية,
+ * أفلام عربية, مسلسلات تركية مدبلجة (the census shows no single
+ * Turkish-dubbed category, only year shelves 2021-2017, shipped
+ * as presented), مسلسلات رمضان 2026-2017, diagnostic row last —
+ * 19 content rows instead of 140. With few rows each can afford
+ * stronger recovery: solve allowed from row 1 (phone; TV stays
+ * plain-only), killer-first once plain is proven landing/
+ * challenged in the session, solve failure cooldown 60 s only,
+ * longer per-row budget. First paint stays fast on a healthy
+ * network (plain first, 6 s); a challenged first row pays one
+ * bounded solve instead of painting a DIAG card.
  */
 class CimaNowProvider : MainAPI() {
     override var mainUrl = "https://cimanow.cc"
@@ -216,10 +233,11 @@ class CimaNowProvider : MainAPI() {
         fun solveAttemptCount(): Int = solveAttempts
         fun hasPersistedCookie(): Boolean = persistedCookie() != null
         private const val SOLVE_COOLDOWN_MS = 60_000L
-        // v2 home first-paint budget (141 sequential sections).
+        // v8 home budget (19 content rows, lightened per Mohamed):
+        // plain first 6 s, recovery solve from row 1 on phone.
         private const val HOME_PLAIN_TIMEOUT_SEC = 6L
-        private const val HOME_SECTION_BUDGET_MS = 12_000L
-        private const val HOME_SOLVE_MIN_CALL = 2
+        private const val HOME_SECTION_BUDGET_MS = 20_000L
+        private const val HOME_SOLVE_MIN_CALL = 1
         // v7: no 10-min solve mark, no circuit breaker. Solve
         // attempts are bounded only by the 60 s failure cooldown;
         // every row plain-fetches so recovery is always possible.
@@ -230,6 +248,9 @@ class CimaNowProvider : MainAPI() {
         @Volatile var solvedModeUntilMs: Long = 0L
         @Volatile var plainBypassUntilMs: Long = 0L
         @Volatile var plainChallengeStreak: Int = 0
+        // v8: plain proven landing/challenged this session ->
+        // killer-first on later fetches (few rows, affordable).
+        @Volatile var plainProvenBadUntilMs: Long = 0L
         val cookieJar =
             java.util.concurrent.ConcurrentHashMap<String, String>()
         @Volatile var firstRowElapsedMs: Long = -1L
@@ -359,12 +380,18 @@ class CimaNowProvider : MainAPI() {
         // v7 plain bypass: clearance proven unusable by raw plain
         // fetches (2+ plain challenges in solved mode) — go
         // killer-first, one request per row instead of two.
-        if (allowSolve && System.currentTimeMillis() < plainBypassUntilMs &&
+        // v8: also killer-first once plain is proven landing/
+        // challenged in this session; with 19 home rows the
+        // stronger recovery is affordable, and v7 still painted
+        // DIAG rows on Mohamed's phone.
+        if (allowSolve && (System.currentTimeMillis() < plainBypassUntilMs ||
+                System.currentTimeMillis() < plainProvenBadUntilMs) &&
             System.currentTimeMillis() >= solveBlockedUntilMs
         ) {
-            killerFetch(url, 20L)?.let { return it }
+            killerFetch(url, 45L)?.let { return it }
             noteSolveFailed()
             plainBypassUntilMs = 0L
+            plainProvenBadUntilMs = 0L
             plainChallengeStreak = 0
         }
         val saved = persistedCookie()
@@ -372,6 +399,7 @@ class CimaNowProvider : MainAPI() {
         val plain = raw?.let { Triple(it.code, it.text, it.finalUrl) }
         if (plain != null && plain.first == 200 && !isChallengeText(plain.second)) {
             plainChallengeStreak = 0
+            plainProvenBadUntilMs = 0L
             return SiteFetch(plain.first, plain.second,
                 if (raw?.via == "cache") "cache"
                 else if (saved == null) "plain" else "plain+cookie", plain.third)
@@ -385,6 +413,9 @@ class CimaNowProvider : MainAPI() {
         ) {
             return SiteFetch(plain.first, plain.second, "plain", plain.third)
         }
+        // v8: plain answered landing/challenge/403 — proven bad
+        // for this session; later fetches go killer-first.
+        plainProvenBadUntilMs = System.currentTimeMillis() + COOKIE_TTL_MS
         if (!allowSolve) {
             return plain?.let { SiteFetch(it.first, it.second, "challenged-nosolve", it.third) }
         }
@@ -393,7 +424,7 @@ class CimaNowProvider : MainAPI() {
         }
         // ONE bounded solve attempt per call; ANY failure starts the
         // cooldown so sequential sections never stack solve burns.
-        val solved = killerFetch(url, 70L)
+        val solved = killerFetch(url, 45L)
         if (solved != null) {
             if (System.currentTimeMillis() < solvedModeUntilMs &&
                 ++plainChallengeStreak >= 2
@@ -582,51 +613,22 @@ class CimaNowProvider : MainAPI() {
     override val mainPage = mainPageOf(*buildSections().toTypedArray())
 
     private fun buildSections(): List<Pair<String, String>> {
+        // v8 lightened home per Mohamed's order (2026-12-31):
+        // أحدث الإضافات, الأكثر مشاهدة, الأفلام الأجنبية, الأفلام
+        // العربية, التركية المدبلجة عربي, أقسام رمضان. The census
+        // shows no single Turkish-dubbed category — only year
+        // shelves مسلسلات-تركية-مدبلجة-2021..2017 — shipped as
+        // presented. Ramadan years 2026-2017 as presented.
         val out = mutableListOf<Pair<String, String>>()
         out += "$mainUrl/${encSeg("الاحدث")}/" to "أحدث الإضافات"
         out += "$mainUrl/${encSeg("الاكثر-مشاهدة")}/" to "الأكثر مشاهدة"
-        for (y in 2026 downTo 2017) out += cat("رمضان-$y") to "مسلسلات رمضان $y"
-        out += cat("مسلسلات-عربية") to "مسلسلات عربية"
-        out += cat("مسلسلات-اجنبية") to "مسلسلات أجنبية"
-        out += cat("مسلسلات-تركية") to "مسلسلات تركية"
-        out += cat("مسلسلات-كورية") to "مسلسلات كورية"
-        out += cat("مسلسلات-انيميشن") to "مسلسلات انيميشن"
-        out += cat("مسلسلات-نتفليكس") to "مسلسلات نتفليكس"
         out += cat("افلام-اجنبية") to "أفلام أجنبية"
         out += cat("افلام-عربية") to "أفلام عربية"
-        out += cat("افلام-انيميشن") to "أفلام انيميشن"
-        out += cat("افلام-هندية") to "أفلام هندية"
-        out += cat("افلام-تركية") to "أفلام تركية"
-        out += cat("افلام-كورية") to "أفلام كورية"
-        out += cat("افلام-نتفليكس") to "أفلام نتفليكس"
-        out += cat("افلام-مارفل") to "أفلام مارفل"
-        out += cat("افلام-قصيرة") to "أفلام قصيرة"
-        out += cat("افلام-وثائقية") to "أفلام وثائقية"
-        out += cat("البرامج-التلفزيونية") to "برامج تلفزيونية"
-        out += cat("اطفال") to "أطفال"
-        out += cat("مسرحيات") to "مسرحيات"
-        out += cat("حفلات") to "حفلات"
-        out += cat("مواسم-كاملة") to "مواسم كاملة"
-        // Series / program year shelves exactly as the site presents
-        // them (category sitemap census 2026-12-31).
-        for (y in listOf(2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017, 2016, 2015, 2014, 2013, 2010, 2005, 2004, 2003, 2001)) {
-            out += cat("مسلسلات-عربية-$y") to "مسلسلات عربية $y"
+        for (y in 2021 downTo 2017) {
+            out += cat("مسلسلات-تركية-مدبلجة-$y") to "مسلسلات تركية مدبلجة $y"
         }
-        for (y in 2026 downTo 2005) out += cat("مسلسلات-اجنبية-$y") to "مسلسلات أجنبية $y"
-        for (y in listOf(2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017, 2016, 2015, 2014, 2012, 2011)) {
-            out += cat("مسلسلات-تركية-مترجمة-$y") to "مسلسلات تركية مترجمة $y"
-        }
-        for (y in 2021 downTo 2017) out += cat("مسلسلات-تركية-مدبلجة-$y") to "مسلسلات تركية مدبلجة $y"
-        for (y in listOf(2026, 2025, 2024, 2023, 2022, 2021, 2020, 2007, 2005, 2003)) {
-            out += cat("مسلسلات-انيميشن-$y") to "مسلسلات انيميشن $y"
-        }
-        for (y in listOf(2025, 2024, 2021, 2020, 2019, 2018)) {
-            out += cat("مسلسلات-انيميشن-مترجمة-$y") to "مسلسلات انيميشن مترجمة $y"
-        }
-        for (y in 2026 downTo 2015) out += cat("برامج-تلفزيونية-$y") to "برامج تلفزيونية $y"
-        out += cat("حفلات-2021") to "حفلات 2021"
-        for (y in 2026 downTo 2010) out += "$mainUrl/release-year/$y/" to "إصدارات $y"
-        out += diagData to "تشخيص CimaNow v7"
+        for (y in 2026 downTo 2017) out += cat("رمضان-$y") to "مسلسلات رمضان $y"
+        out += diagData to "تشخيص CimaNow v8"
         return out
     }
 
@@ -813,7 +815,7 @@ class CimaNowProvider : MainAPI() {
         val contentSections = mainPage.filter { it.data != diagData }
         val recorded = contentSections.count { diagRecords.containsKey(it.data) }
         cards += diagCard(
-            "تشخيص CimaNow v7 | جلسة | records=$recorded/${contentSections.size} | " +
+            "تشخيص CimaNow v8 | جلسة | records=$recorded/${contentSections.size} | " +
                 "dev=${if (isTv) "TV" else "PH"} | cookie=${if (hasPersistedCookie()) "yes" else "no"} | " +
                 "cooldown=${cooldownRemainingSec()}s | solves=${solveAttemptCount()} | " +
                 "firstRow=${if (firstRowElapsedMs < 0) "?" else "${firstRowElapsedMs / 1000}s"} | " +
@@ -838,18 +840,18 @@ class CimaNowProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (request.data == diagData) return diagnosticRow(request)
         val t0 = System.currentTimeMillis()
-        // v7 first-paint budget: the FIRST row is plain-only so the
-        // home paints in seconds; recovery solve is allowed from
-        // row 2, bounded only by the 60 s failure cooldown. v6
-        // allowed one deferred solve per 10 min and a circuit
-        // breaker condemned every later row to instant DIAG —
-        // one section loaded, the rest all diagnostic cards.
+        // v8 first-paint budget: plain first (6 s) on every row;
+        // with 19 content rows a challenged row — including the
+        // first — may pay one bounded solve (45 s cap, 60 s
+        // failure cooldown) instead of painting a DIAG card.
+        // TV stays plain-only (WebView solve burns there).
         var callIndex = 0
         var allowHomeSolve = false
         val state = synchronized(sectionStates) {
             if (page <= 1) {
                 if (t0 - homeLastCallMs > 60_000L) {
                     homeCalls = 0; homeConsecFail = 0
+                    plainProvenBadUntilMs = 0L
                     homeFirstCallMs = t0
                     firstRowElapsedMs = -1L
                 }
@@ -871,7 +873,7 @@ class CimaNowProvider : MainAPI() {
         var parsedTotal = 0
         var errorText = ""
         try {
-            val budgetMs = if (page <= 1) 8_000L else 15_000L
+            val budgetMs = if (page <= 1) HOME_SECTION_BUDGET_MS else 15_000L
             val maxFetches = if (page <= 1) 2 else 3
             while (fresh.size < 10 && fetches < maxFetches &&
                 (fetches == 0 || System.currentTimeMillis() - t0 < budgetMs)
@@ -950,7 +952,7 @@ class CimaNowProvider : MainAPI() {
             val sectionIndex = mainPage.filter { it.data != diagData }
                 .indexOfFirst { it.data == request.data }
             val diag = diagCard(
-                "تشخيص CimaNow v7 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص CimaNow v8 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
                 sectionIndex
             )
             return newHomePageResponse(request.name, listOf(diag), false)
@@ -1058,7 +1060,7 @@ class CimaNowProvider : MainAPI() {
             val contentSections = mainPage.filter { it.data != diagData }
             val plotText = if (index < 0) {
                 val recorded = contentSections.count { diagRecords.containsKey(it.data) }
-                "تشخيص CimaNow v7 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
+                "تشخيص CimaNow v8 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\ncookie=${if (hasPersistedCookie()) "yes" else "no"}\n" +
                     "cooldown=${cooldownRemainingSec()}s\nsolves=${solveAttemptCount()}\n" +
                     "mainUrl=$mainUrl"
@@ -1068,13 +1070,13 @@ class CimaNowProvider : MainAPI() {
                 if (section == null || rec == null) {
                     "pending | no fetch recorded | ${section?.name ?: "?"}"
                 } else {
-                    "تشخيص CimaNow v7 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
+                    "تشخيص CimaNow v8 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
                         "parsed=${rec.parsed}\nfresh=${rec.fresh}\nstate=${rec.state}\n" +
                         "via=${rec.via}\ntitle=${rec.title}\nerror=${rec.error}\n" +
                         "elapsed=${rec.elapsedMs}ms\nurl=${section.data}"
                 }
             }
-            return diagLoadPage(url, "تشخيص CimaNow v7", plotText)
+            return diagLoadPage(url, "تشخيص CimaNow v8", plotText)
         }
         // v5: reopening a collected series is instant (30 min cache).
         seriesKeyByUrl[url]?.let { key ->
@@ -1100,7 +1102,7 @@ class CimaNowProvider : MainAPI() {
         val fetch = fetchSite(url, allowSolve = true, plainTimeoutSec = 6L)
         if (fetch == null || fetch.code != 200 || isChallengeText(fetch.text)) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v7 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v8 | تعذر فتح التفاصيل",
                 "code=${fetch?.code ?: -1}\nvia=${fetch?.via ?: "null"}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
@@ -1114,7 +1116,7 @@ class CimaNowProvider : MainAPI() {
             title.contains("عندما يكون للمشاهدة")
         ) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v7 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v8 | تعذر فتح التفاصيل",
                 "no title (landing fallback?)\ndev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
         }
@@ -1485,7 +1487,7 @@ class CimaNowProvider : MainAPI() {
                 episodes
             ) {
                 posterUrl = poster; this.year = year
-                this.plot = "تشخيص CimaNow v7 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
+                this.plot = "تشخيص CimaNow v8 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
                     (plot?.let { "\n$it" } ?: "")
                 this.recommendations = recommendations
                 trailers = trailerFor(displayTitle, isSeries = true, siteTrailer = siteTrailer)
@@ -2253,8 +2255,8 @@ class CimaNowProvider : MainAPI() {
     ) {
         callback(
             newExtractorLink(
-                source = "DEBUG CimaNow v7 | $info",
-                name = "DEBUG CimaNow v7 | $info",
+                source = "DEBUG CimaNow v8 | $info",
+                name = "DEBUG CimaNow v8 | $info",
                 url = "https://127.0.0.1/cimanow-debug.m3u8",
                 type = ExtractorLinkType.M3U8
             ) {

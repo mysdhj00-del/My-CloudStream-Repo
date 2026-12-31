@@ -38,7 +38,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * CimaNow v5 (2026-12-31): cimanow.cc (سيما ناو), built to the
+ * CimaNow v6 (2026-12-31): cimanow.cc (سيما ناو), built to the
  * Brestj/MovizLand/HotCima/Elif standing spec after the third-party
  * cimanow addon crashed on the user's CloudStream 4.9.0+ with a
  * NoSuchMethodError on the Episode constructor. This build uses only
@@ -136,6 +136,29 @@ import org.jsoup.nodes.Element
  * first-page budget, parallel switch + dig in loadLinks with
  * tighter deadlines, trailer fetch capped 5 s. Completeness and
  * grouping unchanged.
+ *
+ * v6 (2026-12-31): v5 still slow on device, and entering الكبير
+ * اوى from the Ramadan section showed one season eps 13-30 only.
+ * Investigation proved the Ramadan entry is not special (card =
+ * ج8 hub, expected set complete); the 18-episode shape needs one
+ * gate zeroing search pages 2-6: (1) merge deadline set BEFORE
+ * page 1, a Cloudflare solve burning up to 70 s ate the whole
+ * 30 s merge budget; (2) a challenged parallel batch was dropped
+ * silently with no retry; (3) parallelSiteFetch awaited futures
+ * in order, one hung fetch discarded completed batch-mates;
+ * (4) pager max regex on raw text vs WP &#038;page= escaping;
+ * (5) partial collections and landing text were cached and
+ * re-served. Panel consensus (duck.ai) applied where it fits:
+ * parallelism capped at 4, progressive loadLinks emission with
+ * an 8 s per-server dig budget, never cache errors/empty/landing,
+ * session reuse kept, servers deferred until play. Sections stay
+ * 141 per Mohamed's standing order. Fixes: merge deadline starts
+ * after page 1; failed batch pages retried sequentially through
+ * fetchSite; completed futures harvested first; pager read from
+ * DOM anchors; series cached only when complete or cleanly
+ * exhausted; canonical hierarchical category URLs (sitemap
+ * census: 27 categories, incl. all Ramadan years) so home rows
+ * skip one redirect round trip each.
  */
 class CimaNowProvider : MainAPI() {
     override var mainUrl = "https://cimanow.cc"
@@ -182,9 +205,11 @@ class CimaNowProvider : MainAPI() {
         @Volatile var firstRowElapsedMs: Long = -1L
         // v5 session caches + bounded executor for parallel plain
         // fetches (raw HttpURLConnection in plain threads; the CI
-        // classpath has no coroutines library).
+        // classpath has no coroutines library). v6: pool capped at
+        // 4 (panel consensus: open parallelism hurts on a
+        // challenged network; 3-5 concurrent is the sweet spot).
         val fetchPool: java.util.concurrent.ExecutorService =
-            java.util.concurrent.Executors.newFixedThreadPool(6) { r ->
+            java.util.concurrent.Executors.newFixedThreadPool(4) { r ->
                 Thread(r, "cimanow-fetch").apply { isDaemon = true }
             }
         const val TEXT_CACHE_TTL_MS = 5 * 60 * 1000L
@@ -370,8 +395,13 @@ class CimaNowProvider : MainAPI() {
                     if (bytes.size > 4_000_000) bytes.copyOf(4_000_000) else bytes,
                     Charsets.UTF_8
                 )
-                if (code == 200 && cacheable(url) &&
-                    !isChallengeText(text)
+                // v6 (panel + investigation fix 5): never cache
+                // errors, challenge pages, empty bodies or the
+                // landing fallback — a cached landing page re-served
+                // zero cards for 5 min and poisoned the merge.
+                if (code == 200 && cacheable(url) && text.isNotBlank() &&
+                    !isChallengeText(text) &&
+                    !text.contains("عندما يكون للمشاهدة")
                 ) {
                     if (textCache.size > 400) textCache.clear()
                     textCache[url] = System.currentTimeMillis() to text
@@ -387,7 +417,11 @@ class CimaNowProvider : MainAPI() {
     }
 
     /** Fetch many plain pages in parallel; results in input order,
-     *  null past the deadline. */
+     *  null past the deadline. v6 (investigation fix 3): completed
+     *  futures are harvested first — awaiting in input order let
+     *  one hung fetch (DNS lookup has no timeout in
+     *  HttpURLConnection) consume the deadline and discard
+     *  completed batch-mates, zeroing whole merge batches. */
     private fun parallelSiteFetch(
         urls: List<String>, timeoutMs: Int, deadlineMs: Long
     ): List<SiteFetch?> {
@@ -395,18 +429,56 @@ class CimaNowProvider : MainAPI() {
         val futures = urls.map { u ->
             fetchPool.submit(java.util.concurrent.Callable { rawFetch(u, timeoutMs) })
         }
-        return futures.map { f ->
-            val remaining = deadlineMs - System.currentTimeMillis()
-            if (remaining <= 0) null else runCatching {
-                f.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
-            }.getOrNull()
+        val out = arrayOfNulls<SiteFetch>(urls.size)
+        val pending = futures.indices.toMutableSet()
+        // A legit fetch is bounded by connect+read timeouts; wait
+        // at most that plus grace for stragglers, never the whole
+        // caller deadline, so one DNS-hung slot cannot stall the
+        // batch (its retry runs sequentially afterwards).
+        val waitUntil = minOf(
+            deadlineMs,
+            System.currentTimeMillis() + timeoutMs * 2L + 2_000L
+        )
+        while (pending.isNotEmpty()) {
+            val done = pending.filter { futures[it].isDone }
+            for (i in done) {
+                out[i] = runCatching { futures[i].get() }.getOrNull()
+                pending.remove(i)
+            }
+            if (pending.isEmpty()) break
+            val remaining = waitUntil - System.currentTimeMillis()
+            if (remaining <= 0) break
+            Thread.sleep(minOf(25L, remaining))
         }
+        for (i in pending) runCatching { futures[i].cancel(true) }
+        return out.toList()
     }
 
     private fun encSeg(s: String): String =
         java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 
-    private fun cat(slug: String): String = "$mainUrl/category/${encSeg(slug)}/"
+    // v6: canonical hierarchical category URLs (category sitemap
+    // census 2026-12-31: 27 categories live under a parent; the
+    // flat slug 301-redirects, costing one round trip per home
+    // row page). Panel consensus: fewer requests beats faster
+    // requests.
+    private val categoryParents = mapOf(
+        "افلام-اجنبية" to "الافلام", "افلام-انيميشن" to "الافلام",
+        "افلام-تركية" to "الافلام", "افلام-عربية" to "الافلام",
+        "افلام-قصيرة" to "الافلام", "افلام-كورية" to "الافلام",
+        "افلام-مارفل" to "الافلام", "افلام-نتفليكس" to "الافلام",
+        "افلام-هندية" to "الافلام", "افلام-وثائقية" to "الافلام",
+        "مسلسلات-اجنبية" to "المسلسلات", "مسلسلات-انيميشن" to "المسلسلات",
+        "مسلسلات-تركية" to "المسلسلات", "مسلسلات-عربية" to "المسلسلات",
+        "مسلسلات-كورية" to "المسلسلات", "مسلسلات-نتفليكس" to "المسلسلات",
+        "البرامج-تلفزيونية" to "برامج-تلفزيونية"
+    )
+    private fun cat(slug: String): String {
+        val parent = categoryParents[slug]
+            ?: if (slug.startsWith("رمضان-")) "رمضان" else null
+        return if (parent == null) "$mainUrl/category/${encSeg(slug)}/"
+        else "$mainUrl/category/${encSeg(parent)}/${encSeg(slug)}/"
+    }
 
     private val diagData = "$mainUrl/home/#cimanow-diag"
 
@@ -457,7 +529,7 @@ class CimaNowProvider : MainAPI() {
         for (y in 2026 downTo 2015) out += cat("برامج-تلفزيونية-$y") to "برامج تلفزيونية $y"
         out += cat("حفلات-2021") to "حفلات 2021"
         for (y in 2026 downTo 2010) out += "$mainUrl/release-year/$y/" to "إصدارات $y"
-        out += diagData to "تشخيص CimaNow v5"
+        out += diagData to "تشخيص CimaNow v6"
         return out
     }
 
@@ -644,7 +716,7 @@ class CimaNowProvider : MainAPI() {
         val contentSections = mainPage.filter { it.data != diagData }
         val recorded = contentSections.count { diagRecords.containsKey(it.data) }
         cards += diagCard(
-            "تشخيص CimaNow v5 | جلسة | records=$recorded/${contentSections.size} | " +
+            "تشخيص CimaNow v6 | جلسة | records=$recorded/${contentSections.size} | " +
                 "dev=${if (isTv) "TV" else "PH"} | cookie=${if (hasPersistedCookie()) "yes" else "no"} | " +
                 "cooldown=${cooldownRemainingSec()}s | solves=${solveAttemptCount()} | " +
                 "firstRow=${if (firstRowElapsedMs < 0) "?" else "${firstRowElapsedMs / 1000}s"} | " +
@@ -699,7 +771,7 @@ class CimaNowProvider : MainAPI() {
             )
             if (callIndex == 1) firstRowElapsedMs = System.currentTimeMillis() - t0
             val diag = buildCard(
-                "تشخيص CimaNow v5 | ${request.name} | circuit-open | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص CimaNow v6 | ${request.name} | circuit-open | dev=${if (isTv) "TV" else "PH"}",
                 "$mainUrl/home/", null, null, false
             )
             return newHomePageResponse(request.name, listOf(diag), false)
@@ -781,7 +853,7 @@ class CimaNowProvider : MainAPI() {
         }
         if (fresh.isEmpty() && page <= 1) {
             val diag = buildCard(
-                "تشخيص CimaNow v5 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص CimaNow v6 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
                 "$mainUrl/home/", null, null, false
             )
             return newHomePageResponse(request.name, listOf(diag), false)
@@ -889,7 +961,7 @@ class CimaNowProvider : MainAPI() {
             val contentSections = mainPage.filter { it.data != diagData }
             val plotText = if (index < 0) {
                 val recorded = contentSections.count { diagRecords.containsKey(it.data) }
-                "تشخيص CimaNow v5 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
+                "تشخيص CimaNow v6 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\ncookie=${if (hasPersistedCookie()) "yes" else "no"}\n" +
                     "cooldown=${cooldownRemainingSec()}s\nsolves=${solveAttemptCount()}\n" +
                     "mainUrl=$mainUrl"
@@ -899,13 +971,13 @@ class CimaNowProvider : MainAPI() {
                 if (section == null || rec == null) {
                     "pending | no fetch recorded | ${section?.name ?: "?"}"
                 } else {
-                    "تشخيص CimaNow v5 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
+                    "تشخيص CimaNow v6 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
                         "parsed=${rec.parsed}\nfresh=${rec.fresh}\nstate=${rec.state}\n" +
                         "via=${rec.via}\ntitle=${rec.title}\nerror=${rec.error}\n" +
                         "elapsed=${rec.elapsedMs}ms\nurl=${section.data}"
                 }
             }
-            return diagLoadPage(url, "تشخيص CimaNow v5", plotText)
+            return diagLoadPage(url, "تشخيص CimaNow v6", plotText)
         }
         // v5: reopening a collected series is instant (30 min cache).
         seriesKeyByUrl[url]?.let { key ->
@@ -931,12 +1003,11 @@ class CimaNowProvider : MainAPI() {
         val fetch = fetchSite(url, allowSolve = true, plainTimeoutSec = 6L)
         if (fetch == null || fetch.code != 200 || isChallengeText(fetch.text)) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v5 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v6 | تعذر فتح التفاصيل",
                 "code=${fetch?.code ?: -1}\nvia=${fetch?.via ?: "null"}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
         }
-        cachedDetailUrl = url; cachedDetailText = fetch.text
         val doc = Jsoup.parse(fetch.text, url)
         val rawTitle = doc.selectFirst("meta[property=\"og:title\"]")?.attr("content")?.trim()
             ?: doc.selectFirst("h1")?.text()?.trim()
@@ -946,10 +1017,13 @@ class CimaNowProvider : MainAPI() {
             title.contains("عندما يكون للمشاهدة")
         ) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v5 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v6 | تعذر فتح التفاصيل",
                 "no title (landing fallback?)\ndev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
         }
+        // v6: cache the detail text for loadLinks only once it is
+        // proven a real detail page, never a landing fallback.
+        cachedDetailUrl = url; cachedDetailText = fetch.text
         val poster = fixUrlNull(doc.selectFirst("meta[property=\"og:image\"]")?.attr("content"))
             ?: posterFrom(doc.selectFirst("article picture img"))
             ?: posterFrom(doc.selectFirst("article img"))
@@ -1066,11 +1140,10 @@ class CimaNowProvider : MainAPI() {
             }
         }
         scanExpected(doc)
-        fun collectionComplete(): Boolean {
+        // Site-named expected set reached (variant-blind; gates
+        // the series cache in v6).
+        fun expectedMet(): Boolean {
             if (expectedBySeason.isEmpty()) return false
-            // Variant uploads (مدبلج + مترجم) double the set beyond
-            // the site count; never early-exit while variants exist.
-            if (collected.any { it.variant.isNotBlank() }) return false
             val have = HashMap<Int, HashSet<Int>>()
             for (c in collected) {
                 if (c.ep != null) have.getOrPut(c.season) { HashSet() } += c.ep
@@ -1079,7 +1152,18 @@ class CimaNowProvider : MainAPI() {
                 (have[season]?.size ?: 0) >= count
             }
         }
+        fun collectionComplete(): Boolean {
+            // Variant uploads (مدبلج + مترجم) double the set beyond
+            // the site count; never early-exit while variants exist.
+            if (collected.any { it.variant.isNotBlank() }) return false
+            return expectedMet()
+        }
 
+        // v6: true only when the merge walked every page it meant
+        // to walk with no failed fetch left unrecovered. Gates the
+        // series cache (investigation fix 5): a partial collection
+        // must never be cached and re-served for 30 min.
+        var mergeExhaustedClean = false
         if (looksSeries && !collectionComplete()) {
             var searchCore = core.removePrefix("مسلسل").removePrefix("برنامج")
                 .removePrefix("انمي").trim()
@@ -1101,18 +1185,23 @@ class CimaNowProvider : MainAPI() {
                     }
                 }
                 scanHubAnchors(doc)
-                // v5: merge pages in parallel batches under a 30 s
-                // deadline (v4: sequential, 75 s). Page 1 goes
-                // through fetchSite so one bounded solve can seed
-                // the clearance cookie; the rest are plain parallel
-                // fetches. &page=N is the site pager (&paged=N is the
-                // landing fallback, v4 lesson). No zero-new stop.
-                val mergeDeadlineMs = System.currentTimeMillis() + 30_000
+                // Merge pages in parallel batches of 4 (panel cap).
+                // Page 1 goes through fetchSite so one bounded solve
+                // can seed the clearance cookie; the rest are plain
+                // parallel fetches. &page=N is the site pager
+                // (&paged=N is the landing fallback, v4 lesson). No
+                // zero-new stop (Brestj v17 lesson).
+                // v6 fix 1: the merge deadline starts AFTER page 1.
+                // v5 set it before fetchSite(page 1), whose solve
+                // may burn up to 70 s — a >=30 s solve ate the whole
+                // merge budget and zeroed pages 2-6 (الكبير اوى from
+                // Ramadan: season 8 eps 13-30 only).
                 val encCore = java.net.URLEncoder.encode(searchCore, "UTF-8")
                 fun searchPageUrl(page: Int) =
                     "$mainUrl/?s=$encCore" + if (page > 1) "&page=$page" else ""
                 var totalPages = 1
                 var pagerKnown = false
+                var firstPageOk = false
                 val first = fetchSite(
                     searchPageUrl(1), allowSolve = !isTv, plainTimeoutSec = 6L
                 )
@@ -1120,60 +1209,118 @@ class CimaNowProvider : MainAPI() {
                     !isChallengeText(first.text) &&
                     !first.text.contains("عندما يكون للمشاهدة")
                 ) {
+                    firstPageOk = true
                     val firstDoc = Jsoup.parse(first.text, searchPageUrl(1))
                     collectEpisodes(firstDoc, null)
                     scanHubAnchors(firstDoc)
                     scanExpected(firstDoc)
-                    val pagerMax = Regex("""&page=(\d+)""").findAll(first.text)
+                    // v6 fix 4: pager max from DOM anchors (Jsoup
+                    // entity-decodes hrefs); the raw-text regex
+                    // missed WP-escaped &#038;page= links. Raw text
+                    // (both spellings) stays as fallback.
+                    val domPagerMax = firstDoc.select("a[href]").mapNotNull { el ->
+                        Regex("""[?&]page=(\d+)""").find(el.attr("href"))
+                            ?.groupValues?.get(1)?.toIntOrNull()
+                    }.maxOrNull() ?: 1
+                    val rawPagerMax = Regex("""(?:&|&#038;)page=(\d+)""")
+                        .findAll(first.text)
                         .mapNotNull { it.groupValues[1].toIntOrNull() }
                         .maxOrNull() ?: 1
+                    val pagerMax = maxOf(domPagerMax, rawPagerMax)
                     totalPages = minOf(maxOf(pagerMax, 1), 16)
                     pagerKnown = pagerMax > 1 || !hasNextPage(firstDoc, 1)
                     if (!pagerKnown && hasNextPage(firstDoc, 1)) totalPages = 16
+                }
+                val mergeDeadlineMs = System.currentTimeMillis() + 30_000
+                var walkFailed = !firstPageOk
+                var sawLastPage = false
+                fun ingestSearchPage(page: Int, res: SiteFetch?): Boolean {
+                    if (res == null || res.code != 200 ||
+                        isChallengeText(res.text) ||
+                        res.text.contains("عندما يكون للمشاهدة")
+                    ) return false
+                    val pageDoc = Jsoup.parse(res.text, searchPageUrl(page))
+                    collectEpisodes(pageDoc, null)
+                    scanHubAnchors(pageDoc)
+                    scanExpected(pageDoc)
+                    if (!hasNextPage(pageDoc, page)) sawLastPage = true
+                    return true
                 }
                 var nextPage = 2
                 while (nextPage <= totalPages && !collectionComplete() &&
                     System.currentTimeMillis() < mergeDeadlineMs
                 ) {
-                    val batchEnd = minOf(nextPage + 5, totalPages)
-                    val batchUrls = (nextPage..batchEnd).map { searchPageUrl(it) }
-                    val results = parallelSiteFetch(batchUrls, 6_000, mergeDeadlineMs)
-                    var stop = false
-                    for ((i, res) in results.withIndex()) {
-                        val page = nextPage + i
-                        if (res == null || res.code != 200 ||
-                            isChallengeText(res.text) ||
-                            res.text.contains("عندما يكون للمشاهدة")
-                        ) {
-                            stop = true
-                            continue
+                    val batchEnd = minOf(nextPage + 3, totalPages)
+                    val batchPages = (nextPage..batchEnd).toList()
+                    val results = parallelSiteFetch(
+                        batchPages.map { searchPageUrl(it) },
+                        6_000, mergeDeadlineMs
+                    )
+                    val failedPages = mutableListOf<Int>()
+                    for ((idx, page) in batchPages.withIndex()) {
+                        if (!ingestSearchPage(page, results.getOrNull(idx))) {
+                            failedPages += page
                         }
-                        val pageDoc = Jsoup.parse(res.text, searchPageUrl(page))
-                        collectEpisodes(pageDoc, null)
-                        scanHubAnchors(pageDoc)
-                        scanExpected(pageDoc)
-                        if (!hasNextPage(pageDoc, page)) stop = true
+                    }
+                    // v6 fix 2: sequential retry of failed batch
+                    // pages through fetchSite (one bounded solve;
+                    // the 60 s cooldown prevents per-page solve
+                    // burns). v5 dropped a challenged batch silently
+                    // and broke the merge; v4's sequential walk had
+                    // no such gate. Cost is failure-path only.
+                    for (page in failedPages) {
+                        if (collectionComplete()) break
+                        if (System.currentTimeMillis() >= mergeDeadlineMs) {
+                            walkFailed = true
+                            break
+                        }
+                        val retry = fetchSite(
+                            searchPageUrl(page), allowSolve = !isTv,
+                            plainTimeoutSec = 6L
+                        )
+                        if (!ingestSearchPage(page, retry)) walkFailed = true
                     }
                     nextPage = batchEnd + 1
-                    if (stop && pagerKnown) break
-                    if (stop && results.all { it == null }) break
+                    if (sawLastPage && !pagerKnown) break
                 }
                 if (!collectionComplete() && siblingHubs.isNotEmpty()) {
                     val hubUrls = siblingHubs.take(8)
                     val hubResults =
                         parallelSiteFetch(hubUrls, 6_000, mergeDeadlineMs)
-                    for ((i, res) in hubResults.withIndex()) {
+                    val failedHubs = mutableListOf<String>()
+                    fun ingestHub(hubUrl: String, res: SiteFetch?): Boolean {
                         if (res == null || res.code != 200 ||
-                            isChallengeText(res.text)
-                        ) continue
-                        val hubDoc = Jsoup.parse(res.text, hubUrls[i])
+                            isChallengeText(res.text) ||
+                            res.text.contains("عندما يكون للمشاهدة")
+                        ) return false
+                        val hubDoc = Jsoup.parse(res.text, hubUrl)
                         val hubTitle = cleanTitle(
                             hubDoc.selectFirst("meta[property=\"og:title\"]")
                                 ?.attr("content") ?: hubDoc.title()
                         )
                         collectEpisodes(hubDoc, seasonOfOrNull(hubTitle))
+                        scanExpected(hubDoc)
+                        return true
+                    }
+                    for ((idx, hubUrl) in hubUrls.withIndex()) {
+                        if (!ingestHub(hubUrl, hubResults.getOrNull(idx))) {
+                            failedHubs += hubUrl
+                        }
+                    }
+                    for (hubUrl in failedHubs) {
+                        if (collectionComplete()) break
+                        if (System.currentTimeMillis() >= mergeDeadlineMs) {
+                            walkFailed = true
+                            break
+                        }
+                        val retry = fetchSite(
+                            hubUrl, allowSolve = !isTv, plainTimeoutSec = 6L
+                        )
+                        if (!ingestHub(hubUrl, retry)) walkFailed = true
                     }
                 }
+                mergeExhaustedClean = !walkFailed &&
+                    (collectionComplete() || nextPage > totalPages || sawLastPage)
             }
         }
 
@@ -1203,7 +1350,13 @@ class CimaNowProvider : MainAPI() {
         return if (episodes.isNotEmpty() && looksSeries) {
             val trailerList =
                 trailerFor(displayTitle, isSeries = true, siteTrailer = siteTrailer)
-            if (coreKey.length >= 3) {
+            // v6 fix 5: cache only a complete or cleanly exhausted
+            // collection. v5 cached any non-empty partial for
+            // 30 min and re-served it on reopen (cache poisoning).
+            if (coreKey.length >= 3 &&
+                (expectedMet() ||
+                    (mergeExhaustedClean && expectedBySeason.isEmpty()))
+            ) {
                 seriesCache[coreKey] = CachedSeries(
                     System.currentTimeMillis(), displayTitle, poster, plot,
                     year, isAnimeTitle(title), episodes, recommendations,
@@ -1235,7 +1388,7 @@ class CimaNowProvider : MainAPI() {
                 episodes
             ) {
                 posterUrl = poster; this.year = year
-                this.plot = "تشخيص CimaNow v5 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
+                this.plot = "تشخيص CimaNow v6 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
                     (plot?.let { "\n$it" } ?: "")
                 this.recommendations = recommendations
                 trailers = trailerFor(displayTitle, isSeries = true, siteTrailer = siteTrailer)
@@ -1894,36 +2047,61 @@ class CimaNowProvider : MainAPI() {
             val ordered = embedQueue.sortedBy { rank(it.second) }
             val deadline = t0 + 25_000
             val fallbackEmbeds = mutableListOf<Pair<String, String>>()
-            // v5: dig all servers in parallel, emit in ranked order.
+            // v6 (panel consensus): dig servers in parallel (pool
+            // capped at 4) and emit each server's links as soon as
+            // its dig completes — progressive display, a slow
+            // server never blocks the rest. Per-server dig budget
+            // 8 s (Haiku: 5-8 s timeout per server). Ranked order
+            // preferred among servers done in the same harvest
+            // round; completed futures harvested first (fix 3).
             val digTargets = ordered.take(12)
             skip += ordered.size - digTargets.size
             val digFutures = digTargets.map { (label, embedUrl) ->
                 fetchPool.submit(
                     java.util.concurrent.Callable {
-                        digEmbed(embedUrl, label, deadline)
+                        digEmbed(
+                            embedUrl, label,
+                            minOf(deadline, System.currentTimeMillis() + 8_000)
+                        )
                     }
                 )
             }
-            for ((i, pair) in digTargets.withIndex()) {
-                val (label, embedUrl) = pair
-                if (dig >= 10) { skip++; continue }
-                val remaining = deadline - System.currentTimeMillis()
-                val result = if (remaining <= 0) null else runCatching {
-                    digFutures[i].get(
-                        remaining, java.util.concurrent.TimeUnit.MILLISECONDS
-                    )
-                }.getOrNull()
-                var any = false
-                if (result != null) {
-                    for ((l, u) in result.direct) {
-                        if (emit(l, u, embedUrl)) { dig++; any = true }
+            val pendingDig = digFutures.indices.toMutableSet()
+            while (pendingDig.isNotEmpty() && dig < 10) {
+                val done = pendingDig.filter { digFutures[it].isDone }
+                    .sortedBy { rank(digTargets[it].second) }
+                if (done.isEmpty()) {
+                    if (System.currentTimeMillis() >= deadline) break
+                    Thread.sleep(25)
+                    continue
+                }
+                for (idx in done) {
+                    pendingDig.remove(idx)
+                    val (label, embedUrl) = digTargets[idx]
+                    val result = runCatching { digFutures[idx].get() }.getOrNull()
+                    var any = false
+                    if (result != null) {
+                        for ((l, u) in result.direct) {
+                            if (emit(l, u, embedUrl)) { dig++; any = true }
+                        }
                     }
+                    trail.append(" ").append(hostTag(embedUrl)).append(":")
+                        .append(if (any) "dig" else "nodig")
+                    if (!any) {
+                        fallbackEmbeds += result?.embeds ?: listOf(label to embedUrl)
+                    }
+                    if (dig >= 10) break
                 }
-                trail.append(" ").append(hostTag(embedUrl)).append(":")
-                    .append(if (any) "dig" else "nodig")
-                if (!any) {
-                    fallbackEmbeds += result?.embeds ?: listOf(label to embedUrl)
-                }
+            }
+            for (idx in pendingDig) {
+                runCatching { digFutures[idx].cancel(true) }
+                skip++
+                val (label, embedUrl) = digTargets[idx]
+                trail.append(" ").append(hostTag(embedUrl)).append(":skip")
+                // Deadline-skipped servers still get the extractor
+                // stage; servers skipped only because enough links
+                // already emitted do not.
+                if (dig < 10) fallbackEmbeds += label to embedUrl
             }
             for ((label, embedUrl) in fallbackEmbeds.distinctBy { it.second }) {
                 if (ext >= 10 || System.currentTimeMillis() > deadline + 10_000) {
@@ -1978,8 +2156,8 @@ class CimaNowProvider : MainAPI() {
     ) {
         callback(
             newExtractorLink(
-                source = "DEBUG CimaNow v5 | $info",
-                name = "DEBUG CimaNow v5 | $info",
+                source = "DEBUG CimaNow v6 | $info",
+                name = "DEBUG CimaNow v6 | $info",
                 url = "https://127.0.0.1/cimanow-debug.m3u8",
                 type = ExtractorLinkType.M3U8
             ) {

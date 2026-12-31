@@ -102,7 +102,11 @@
 // for every section. v11: OkHttp transport, hard deadlines,
 // SOCKS5+HTTP port-ranked pool, visible WebView render +
 // JS-fetch session, feed catalog fallback, gear one-tap fix.
-version = 11
+// v12 (2026-12-31): v11 partial on device (one poster row,
+// grey feed rows, overlay bleed). Solve/render every home row,
+// anti-VPN warning marker, zero-card retry, alpha-0 render
+// container, keyless IMDb posters for feed cards.
+version = 12
 
 android {
     namespace = "com.cimanow"

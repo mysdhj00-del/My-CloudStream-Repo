@@ -314,6 +314,16 @@ import org.jsoup.nodes.Element
  * off (no bleed), render JS fetches paced, and feed cards get
  * keyless IMDb-suggestion posters (exact title + year match,
  * m.media-amazon.com) so the feed fallback is never grey.
+ *
+ * v13 (2026-12-31): panel consensus (duck.ai, 6 models, his
+ * exact wording; 5 respondents) — delete background killer +
+ * free SOCKS5 pool + permanent overlay; home FEED-FIRST with
+ * local cache, no HTML/WebView/proxy in the open path; one
+ * visible WebView session on user tap at first title with
+ * cookie+UA harvest persisted. wp-json?_embed and oEmbed
+ * live-probed 403 site-block, feed content:encoded carries
+ * no images, uploads derivation unreliable (census) — IMDb
+ * keyless posters + local title card remain the poster route.
  */
 class CimaNowProvider : MainAPI() {
     override var mainUrl = "https://cimanow.cc"
@@ -842,35 +852,12 @@ class CimaNowProvider : MainAPI() {
                 directBlockedUntilMs = System.currentTimeMillis() + 90_000L
             }
         }
-        // Exit pool (skip inside proven-dead window).
-        var pool: List<String> = emptyList()
-        if (System.currentTimeMillis() >= proxyDeadUntilMs &&
-            deadlineMs - System.currentTimeMillis() > 9_000L
-        ) {
-            pool = ensureProxies(
-                minOf(t0 + 16_000L, deadlineMs - 8_000L)
-            )
-        }
-        for (spec in pool.take(3)) {
-            if (System.currentTimeMillis() >= deadlineMs) break
-            val r = rawFetch(
-                url, maxOf((plainTimeoutSec * 1000).toInt(), 10_000),
-                proxySpec = spec
-            )
-            if (isValidSiteFetch(r)) {
-                proxyFailCounts.remove(spec)
-                persistWorkingProxy(spec)
-                return SiteFetch(r!!.code, r.text, "proxy", r.finalUrl)
-            }
-            if (isNonChallengeError(r)) {
-                return SiteFetch(r!!.code, r.text, "proxy", r.finalUrl)
-            }
-            lastRaw = r ?: lastRaw
-            markProxyFailure(spec)
-        }
-        // Visible WebView render (phone): the background killer
-        // solve is proven failing for this site; a real visible
-        // WebView is the strongest automatic route left.
+        // v13 panel consensus: free SOCKS5 pool and background
+        // CloudflareKiller DELETED from the route. Remaining:
+        // manual/render session, direct, and ONE visible
+        // WebView session on user tap (load/loadLinks/search
+        // detail contexts pass allowSolve=true; home never
+        // reaches fetchSite at all — feed-first).
         if (siteUrl && allowSolve && !isTv &&
             System.currentTimeMillis() >= renderFailUntilMs &&
             deadlineMs - System.currentTimeMillis() > 12_000L
@@ -879,28 +866,11 @@ class CimaNowProvider : MainAPI() {
             if (isValidSiteFetch(rendered)) return rendered
             lastRaw = rendered ?: lastRaw
         }
-        // Killer last, deadline-capped via app.get timeout.
-        if (allowSolve && !isTv &&
-            System.currentTimeMillis() >= solveBlockedUntilMs &&
-            deadlineMs - System.currentTimeMillis() > 10_000L
-        ) {
-            val budgetSec = minOf(
-                30L, (deadlineMs - System.currentTimeMillis()) / 1000L
-            )
-            val solved = killerFetch(url, budgetSec)
-            if (solved != null) {
-                plainChallengeStreak = 0
-                plainProvenBadUntilMs = 0L
-                return solved
-            }
-            noteSolveFailed()
-        }
         plainProvenBadUntilMs = System.currentTimeMillis() + COOKIE_TTL_MS
         return lastRaw?.let {
             SiteFetch(it.code, it.text,
                 when {
                     it.via.startsWith("challenged") -> it.via
-                    pool.isNotEmpty() -> "challenged-proxy"
                     System.currentTimeMillis() < renderFailUntilMs ->
                         "challenged-render"
                     System.currentTimeMillis() < solveBlockedUntilMs ->
@@ -940,7 +910,32 @@ class CimaNowProvider : MainAPI() {
     }
 
     private fun ensureRenderSession(): WebView? {
-        renderWebView?.let { return it }
+        renderWebView?.let { existing ->
+            if (renderContainer?.parent == null) {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                Handler(Looper.getMainLooper()).post {
+                    runCatching {
+                        val activity = CommonActivity.activity
+                        val root = activity?.window?.decorView as? ViewGroup
+                        val container = renderContainer
+                        if (root != null && container != null &&
+                            container.parent == null
+                        ) {
+                            root.addView(
+                                container,
+                                FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                            )
+                        }
+                    }
+                    latch.countDown()
+                }
+                latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            return existing
+        }
         val latch = java.util.concurrent.CountDownLatch(1)
         Handler(Looper.getMainLooper()).post {
             runCatching {
@@ -995,6 +990,19 @@ class CimaNowProvider : MainAPI() {
         }
         latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
         return renderWebView
+    }
+
+    /** v13: no permanent overlay. After a successful pass the
+     *  container leaves the window entirely; the WebView is
+     *  retained detached for same-origin JS fetch and only
+     *  reattached for a fresh user-tap pass. */
+    private fun detachRenderOverlay() {
+        val container = renderContainer ?: return
+        Handler(Looper.getMainLooper()).post {
+            runCatching {
+                (container.parent as? ViewGroup)?.removeView(container)
+            }
+        }
     }
 
     private fun dropRenderSession() {
@@ -1065,6 +1073,7 @@ class CimaNowProvider : MainAPI() {
                 if (!html.isNullOrBlank()) {
                     if (!isChallengeText(html)) {
                         harvestRenderCookies()
+                        detachRenderOverlay()
                         return SiteFetch(200, html, "render", url)
                     }
                     break
@@ -1113,6 +1122,7 @@ class CimaNowProvider : MainAPI() {
                     renderFailUntilMs = 0L
                     directBlockedUntilMs = 0L
                     harvestRenderCookies()
+                    detachRenderOverlay()
                     if (cacheable(url)) {
                         textCache[url] =
                             System.currentTimeMillis() to html
@@ -1214,10 +1224,8 @@ class CimaNowProvider : MainAPI() {
         // Sticky exit: parallel merge/switch fetches reuse the
         // working proxy once the direct exit is blocked, so
         // collection pages share the exit that passed.
-        val effectiveProxy = proxySpec ?: if (
-            !forceDirect && url.contains("cimanow.cc") &&
-            System.currentTimeMillis() < directBlockedUntilMs
-        ) workingProxies.firstOrNull() else null
+        // v13: no proxy exit in any route (panel consensus).
+        val effectiveProxy = proxySpec
         if (cacheable(url)) {
             textCache[url]?.let { (ts, text) ->
                 if (System.currentTimeMillis() - ts < TEXT_CACHE_TTL_MS) {
@@ -1410,7 +1418,7 @@ class CimaNowProvider : MainAPI() {
             out += cat("مسلسلات-تركية-مدبلجة-$y") to "مسلسلات تركية مدبلجة $y"
         }
         for (y in 2026 downTo 2017) out += cat("رمضان-$y") to "مسلسلات رمضان $y"
-        out += diagData to "تشخيص CimaNow v12"
+        out += diagData to "تشخيص CimaNow v13"
         return out
     }
 
@@ -1721,6 +1729,23 @@ class CimaNowProvider : MainAPI() {
         return out
     }
 
+    /** Local designed title card (panel: never grey placeholder):
+     *  SVG data URI with the title on a dark gradient. */
+    private fun titleCardPoster(title: String): String {
+        val safe = title.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace("\"", "&quot;")
+        val svg = "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='600'>" +
+            "<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>" +
+            "<stop offset='0' stop-color='#1b2a4a'/>" +
+            "<stop offset='1' stop-color='#0b0f1a'/></linearGradient></defs>" +
+            "<rect width='400' height='600' fill='url(#g)'/>" +
+            "<text x='200' y='300' fill='#ffffff' font-size='30' " +
+            "text-anchor='middle' font-family='sans-serif'>" + safe +
+            "</text></svg>"
+        return "data:image/svg+xml;utf8," +
+            java.net.URLEncoder.encode(svg, "UTF-8").replace("+", "%20")
+    }
+
     private fun feedCards(items: List<FeedItem>): List<SearchResponse> {
         val posters = feedPosters(items)
         val out = mutableListOf<SearchResponse>()
@@ -1735,7 +1760,7 @@ class CimaNowProvider : MainAPI() {
                     item.title.startsWith("برنامج"))
             if (!isSeries) {
                 out += buildCard(
-                    item.title, item.link, posters[item.link], null, false
+                    item.title, item.link, posters[item.link] ?: titleCardPoster(item.title), null, false
                 )
                 continue
             }
@@ -1744,12 +1769,51 @@ class CimaNowProvider : MainAPI() {
             if (!posterIndexByKey.containsKey(key)) {
                 posterIndexByKey[key] = out.size
                 out += buildCard(
-                    core, item.link, posters[item.link], null, true,
+                    core, item.link, posters[item.link] ?: titleCardPoster(core), null, true,
                     animeHint = isAnimeTitle(item.title)
                 )
             }
         }
         return out
+    }
+
+    // v13 local feed cache: reopen/offline serves instantly.
+    private fun feedCacheKey(data: String, page: Int): String =
+        "feed_" + (data + "|" + page).hashCode().toString()
+    private fun feedCacheGet(data: String, page: Int): List<FeedItem> {
+        val raw = prefs()?.getString(feedCacheKey(data, page), null)
+            ?: return emptyList()
+        return runCatching {
+            val o = org.json.JSONObject(raw)
+            val arr = o.optJSONArray("items") ?: return emptyList()
+            (0 until arr.length()).mapNotNull { i ->
+                val it = arr.optJSONObject(i) ?: return@mapNotNull null
+                FeedItem(
+                    it.optString("t"), it.optString("l"),
+                    it.optString("p"),
+                    listOf(it.optString("c")), it.optString("d")
+                )
+            }.filter { it.title.isNotBlank() && it.link.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+    private fun feedCachePut(data: String, page: Int, items: List<FeedItem>) {
+        if (items.isEmpty()) return
+        runCatching {
+            val arr = org.json.JSONArray()
+            for (it in items) {
+                arr.put(org.json.JSONObject()
+                    .put("t", it.title).put("l", it.link)
+                    .put("p", it.pubDate)
+                    .put("c", it.cats.joinToString(","))
+                    .put("d", it.desc))
+            }
+            prefs()?.edit()?.putString(
+                feedCacheKey(data, page),
+                org.json.JSONObject()
+                    .put("ts", System.currentTimeMillis())
+                    .put("items", arr).toString()
+            )?.apply()
+        }
     }
 
     /** Feed query for a home section, or null. أحدث الإضافات
@@ -1766,10 +1830,16 @@ class CimaNowProvider : MainAPI() {
             data.contains(encSeg("الاحدث")) -> {
                 val merged = listOf(
                     "افلام-اجنبية", "افلام-عربية", "رمضان-2026"
-                ).flatMap { catSlug ->
-                    feedItems(
-                        "category_name=${encSeg(catSlug)}&paged=$page"
-                    )
+                ).map { catSlug ->
+                    fetchPool.submit(java.util.concurrent.Callable {
+                        feedItems(
+                            "category_name=${encSeg(catSlug)}&paged=$page"
+                        )
+                    })
+                }.flatMap {
+                    runCatching {
+                        it.get(9, java.util.concurrent.TimeUnit.SECONDS)
+                    }.getOrDefault(emptyList())
                 }
                 merged.sortedByDescending { it.pubDate }
                     .distinctBy { it.link }.take(18)
@@ -1788,7 +1858,7 @@ class CimaNowProvider : MainAPI() {
         val contentSections = mainPage.filter { it.data != diagData }
         val recorded = contentSections.count { diagRecords.containsKey(it.data) }
         cards += diagCard(
-            "تشخيص CimaNow v12 | جلسة | records=$recorded/${contentSections.size} | " +
+            "تشخيص CimaNow v13 | جلسة | records=$recorded/${contentSections.size} | " +
                 "dev=${if (isTv) "TV" else "PH"} | cookie=${if (hasPersistedCookie()) "yes" else "no"} | " +
                 "manual=${if (hasManualCookie()) "yes" else "no"} | " +
                 "cooldown=${cooldownRemainingSec()}s | solves=${solveAttemptCount()} | " +
@@ -1815,178 +1885,66 @@ class CimaNowProvider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (request.data == diagData) return diagnosticRow(request)
+        // v13 panel consensus: home FEED-FIRST. RSS per category
+        // + local cache; no HTML/WebView/proxy/killer in the
+        // open path — never black, never grey-only (IMDb posters
+        // + local title cards), cache serves reopen/offline.
         val t0 = System.currentTimeMillis()
-        // v8 first-paint budget: plain first (6 s) on every row;
-        // with 19 content rows a challenged row — including the
-        // first — may pay one bounded solve (45 s cap, 60 s
-        // failure cooldown) instead of painting a DIAG card.
-        // TV stays plain-only (WebView solve burns there).
-        var callIndex = 0
-        var allowHomeSolve = false
         val state = synchronized(sectionStates) {
             if (page <= 1) {
                 if (t0 - homeLastCallMs > 60_000L) {
                     homeCalls = 0; homeConsecFail = 0
-                    plainProvenBadUntilMs = 0L
-                    homeFirstCallMs = t0
-                    firstRowElapsedMs = -1L
+                    homeFirstCallMs = t0; firstRowElapsedMs = -1L
                 }
-                homeLastCallMs = t0
-                homeCalls++
-                callIndex = homeCalls
-                // v12: solve/render on EVERY row — v11 allowed
-                // it only on call 1, so a session dying at row 3
-                // stranded all later rows on grey feed cards.
-                // Cooldowns + hard deadlines bound the burns.
-                allowHomeSolve = !isTv
+                homeLastCallMs = t0; homeCalls++
+                SectionState().also { sectionStates[request.data] = it }
+            } else {
+                sectionStates.getOrPut(request.data) {
+                    SectionState().apply { feedPage = page }
+                }
             }
-            if (page <= 1) SectionState().also { sectionStates[request.data] = it }
-            else sectionStates.getOrPut(request.data) { SectionState().apply { nextSitePage = page } }
         }
-        val fresh = mutableListOf<SearchResponse>()
-        var hasNext = false
-        var fetches = 0
-        var lastVia = "none"
-        var lastCode = -1
-        var lastBytes = 0
-        var lastTitle = ""
-        var parsedTotal = 0
-        var errorText = ""
-        try {
-            val budgetMs = if (page <= 1) HOME_SECTION_BUDGET_MS else 15_000L
-            val maxFetches = if (page <= 1) 2 else 3
-            while (fresh.size < 10 && fetches < maxFetches &&
-                (fetches == 0 || System.currentTimeMillis() - t0 < budgetMs)
-            ) {
-                val sitePage = state.nextSitePage
-                val fetch = fetchSite(
-                    sectionUrl(request.data, sitePage),
-                    allowSolve = if (page <= 1) allowHomeSolve else !isTv,
-                    plainTimeoutSec = HOME_PLAIN_TIMEOUT_SEC,
-                    // v11 hard row deadline: first row may pay
-                    // harvest/render once; later rows stay light.
-                    deadlineMs = t0 + if (page <= 1 && callIndex <= 2) {
-                        35_000L
-                    } else 25_000L
-                )
-                fetches++
-                if (fetch == null) break
-                lastVia = fetch.via; lastCode = fetch.code
-                lastBytes = fetch.text.toByteArray(Charsets.UTF_8).size
-                lastTitle = pageTitleOf(fetch.text)
-                if (fetch.code != 200 || isChallengeText(fetch.text)) break
-                val doc = Jsoup.parse(fetch.text, request.data)
-                val cards = parseCards(doc)
-                if (cards.isEmpty()) {
-                    // v12: 200 with zero cards = warning/soft-block
-                    // shape. Do not advance the cursor; kill the
-                    // render session that served it and retry once
-                    // through the remaining routes.
-                    renderOkUntilMs = 0L
-                    if (fetches < maxFetches) continue
-                    break
-                }
-                // v7: cursor advances only on a real content page;
-                // a failed fetch must not skip a site page.
-                state.nextSitePage = sitePage + 1
-                parsedTotal += cards.size
-                var freshHere = 0
-                for (card in cards) {
-                    val core = stripSeriesTitle(card.name).ifBlank { card.name }
-                    if (!state.seen.add(card.url)) continue
-                    if ((card.type == TvType.TvSeries || card.type == TvType.Anime) &&
-                        !state.seenSeries.add(normKey(core))
-                    ) continue
-                    fresh += card; freshHere++
-                }
-                hasNext = cards.isNotEmpty() && hasNextPage(doc, sitePage)
-                // v7 (panel: fewer requests): fetch-ahead only when
-                // the page parsed cards but every one was a
-                // duplicate. A row with fresh posters stops at one
-                // request; sideways scroll loads the next page.
-                if (!hasNext) break
-                if (freshHere > 0 && page <= 1) break
-                if (freshHere == 0 && cards.isEmpty()) break
-            }
-        } catch (e: Throwable) {
-            if (e.javaClass.name.endsWith("CancellationException")) throw e
-            hasNext = false
-            errorText = e.javaClass.simpleName + ": " + (e.message ?: "")
+        val feedPage = if (page <= 1) 1 else state.feedPage
+        var items = runCatching {
+            sectionFeedItems(request.data, feedPage)
+        }.getOrDefault(emptyList())
+        var via = "feed"
+        if (items.isNotEmpty()) {
+            feedCachePut(request.data, feedPage, items)
+        } else {
+            items = feedCacheGet(request.data, feedPage)
+            via = "feed-cache"
         }
         if (page <= 1) {
-            val stateWord = when {
-                errorText.isNotBlank() -> "exception"
-                lastCode == -1 -> "no-response"
-                lastCode == 200 && lastTitle.contains("Just a moment") -> "CF-challenge"
-                lastVia.startsWith("challenged") -> "CF-challenge"
-                lastCode != 200 -> "http-error"
-                parsedTotal == 0 -> "zero-cards"
-                else -> "content"
+            if (homeCalls == 1) {
+                firstRowElapsedMs = System.currentTimeMillis() - t0
             }
             diagRecords[request.data] = DiagRecord(
-                request.name, lastCode, lastBytes, parsedTotal, fresh.size,
-                stateWord, lastVia, lastTitle, errorText,
-                System.currentTimeMillis() - t0
+                request.name, if (items.isEmpty()) -1 else 200,
+                items.size, items.size, items.size,
+                if (items.isEmpty()) "feed-empty" else "content-feed",
+                via, "", "", System.currentTimeMillis() - t0
             )
-            if (callIndex == 1) firstRowElapsedMs = System.currentTimeMillis() - t0
-            // v7: no breaker, no solve mark. The consecutive count
-            // is diagnostic only and resets on any success; every
-            // row plain-fetches and can recover on scroll/reopen.
-            if (stateWord == "content" || stateWord == "zero-cards") {
-                homeConsecFail = 0
-            } else {
-                homeConsecFail++
-            }
+            homeConsecFail = if (items.isEmpty()) homeConsecFail + 1 else 0
         }
-        // v11 feed fallback: HTML routes failed — real titles
-        // from the RSS feed beat a DIAG card. Sideways pages
-        // keep paging the feed once in feed mode.
-        if (fresh.isEmpty() && (page <= 1 || state.feedMode)) {
-            val feedPage = if (page <= 1) 1 else state.feedPage
-            val items = runCatching {
-                sectionFeedItems(request.data, feedPage)
-            }.getOrDefault(emptyList())
-            if (items.isNotEmpty()) {
-                state.feedMode = true
-                state.feedPage = feedPage + 1
-                val cards = feedCards(items).filter { card ->
-                    val core = stripSeriesTitle(card.name)
-                        .ifBlank { card.name }
-                    state.seen.add(card.url) &&
-                        (card.type == TvType.Movie ||
-                            state.seenSeries.add(normKey(core)))
-                }
-                if (page <= 1) {
-                    diagRecords[request.data] = DiagRecord(
-                        request.name, 200, items.size, items.size,
-                        cards.size, "content-feed", "feed", "",
-                        "", System.currentTimeMillis() - t0
-                    )
-                    if (callIndex == 1) {
-                        firstRowElapsedMs =
-                            System.currentTimeMillis() - t0
-                    }
-                    homeConsecFail = 0
-                }
-                return newHomePageResponse(
-                    request.name, cards, items.size >= 10
-                )
-            }
-        }
-        if (fresh.isEmpty() && page <= 1) {
-            // v7: the DIAG card opens this section's own record.
-            // v6 pointed it at /home/ — the landing fallback itself
-            // — so tapping it showed "no title (landing fallback?)"
-            // instead of the evidence.
+        if (items.isEmpty()) {
             val sectionIndex = mainPage.filter { it.data != diagData }
                 .indexOfFirst { it.data == request.data }
             val diag = diagCard(
-                "تشخيص CimaNow v12 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص CimaNow v13 | ${request.name} | تعذر تحميل القسم — تحقق من الاتصال ثم أعد الفتح",
                 sectionIndex
             )
             return newHomePageResponse(request.name, listOf(diag), false)
         }
-        return newHomePageResponse(request.name, fresh, hasNext)
+        state.feedMode = true
+        state.feedPage = feedPage + 1
+        val cards = feedCards(items).filter { card ->
+            val core = stripSeriesTitle(card.name).ifBlank { card.name }
+            state.seen.add(card.url) &&
+                (card.type == TvType.Movie ||
+                    state.seenSeries.add(normKey(core)))
+        }
+        return newHomePageResponse(request.name, cards, items.size >= 10)
     }
 
     override suspend fun search(query: String): List<SearchResponse> =
@@ -1997,6 +1955,15 @@ class CimaNowProvider : MainAPI() {
             return emptyList<SearchResponse>().toNewSearchResponseList(false)
         }
         val q = java.net.URLEncoder.encode(query.trim(), "UTF-8")
+        // v13: search feed-first (panel); HTML session only when
+        // the feed has nothing (user-initiated, tap context).
+        val feedFirst = runCatching {
+            feedItems("s=$q&paged=$page")
+        }.getOrDefault(emptyList())
+        if (feedFirst.isNotEmpty()) {
+            return feedCards(feedFirst)
+                .toNewSearchResponseList(feedFirst.size >= 10)
+        }
         val url = "$mainUrl/?s=$q" + if (page > 1) "&page=$page" else ""
         val fetch = fetchSite(
             url, allowSolve = !isTv, plainTimeoutSec = 6L,
@@ -2113,7 +2080,7 @@ class CimaNowProvider : MainAPI() {
             val contentSections = mainPage.filter { it.data != diagData }
             val plotText = if (index < 0) {
                 val recorded = contentSections.count { diagRecords.containsKey(it.data) }
-                "تشخيص CimaNow v12 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
+                "تشخيص CimaNow v13 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\ncookie=${if (hasPersistedCookie()) "yes" else "no"}\n" +
                     "cooldown=${cooldownRemainingSec()}s\nsolves=${solveAttemptCount()}\n" +
                     "proxy=${proxyCount()} directBlocked=${directBlockedSec()}s\n" +
@@ -2124,13 +2091,13 @@ class CimaNowProvider : MainAPI() {
                 if (section == null || rec == null) {
                     "pending | no fetch recorded | ${section?.name ?: "?"}"
                 } else {
-                    "تشخيص CimaNow v12 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
+                    "تشخيص CimaNow v13 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
                         "parsed=${rec.parsed}\nfresh=${rec.fresh}\nstate=${rec.state}\n" +
                         "via=${rec.via}\ntitle=${rec.title}\nerror=${rec.error}\n" +
                         "elapsed=${rec.elapsedMs}ms\nurl=${section.data}"
                 }
             }
-            return diagLoadPage(url, "تشخيص CimaNow v12", plotText)
+            return diagLoadPage(url, "تشخيص CimaNow v13", plotText)
         }
         // v5: reopening a collected series is instant (30 min cache).
         seriesKeyByUrl[url]?.let { key ->
@@ -2213,7 +2180,7 @@ class CimaNowProvider : MainAPI() {
                 }
             }
             return diagLoadPage(
-                url, "تشخيص CimaNow v12 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v13 | تعذر فتح التفاصيل",
                 "code=${fetch?.code ?: -1}\nvia=${fetch?.via ?: "null"}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\nurl=$url\n" +
                     "جرّب ترس ⚙ الإضافة: مرّر تحقق الموقع مرة واحدة " +
@@ -2229,7 +2196,7 @@ class CimaNowProvider : MainAPI() {
             title.contains("عندما يكون للمشاهدة")
         ) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v12 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v13 | تعذر فتح التفاصيل",
                 "no title (landing fallback?)\ndev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
         }
@@ -2600,7 +2567,7 @@ class CimaNowProvider : MainAPI() {
                 episodes
             ) {
                 posterUrl = poster; this.year = year
-                this.plot = "تشخيص CimaNow v12 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
+                this.plot = "تشخيص CimaNow v13 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
                     (plot?.let { "\n$it" } ?: "")
                 this.recommendations = recommendations
                 trailers = trailerFor(displayTitle, isSeries = true, siteTrailer = siteTrailer)
@@ -3368,8 +3335,8 @@ class CimaNowProvider : MainAPI() {
     ) {
         callback(
             newExtractorLink(
-                source = "DEBUG CimaNow v12 | $info",
-                name = "DEBUG CimaNow v12 | $info",
+                source = "DEBUG CimaNow v13 | $info",
+                name = "DEBUG CimaNow v13 | $info",
                 url = "https://127.0.0.1/cimanow-debug.m3u8",
                 type = ExtractorLinkType.M3U8
             ) {

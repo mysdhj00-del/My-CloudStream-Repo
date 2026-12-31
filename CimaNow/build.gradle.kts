@@ -71,7 +71,16 @@
 // solve from row 1 on phone, killer-first once plain is proven
 // landing/challenged in the session, 45 s solve cap, 60 s failure
 // cooldown, longer per-row budget.
-version = 8
+// v9 (2026-12-31): v8 still challenged on device (section + detail
+// code=403 via=challenged-cool, Just a moment...): the background
+// solve itself fails for this site. Mirrors all 301 to cimanow.cc
+// (same CF zone); Render relay egress also 403. Routes layered:
+// (1) manual-pass harvest via settings gear (foreground WebView,
+// user passes once, cf_clearance + exact UA saved, via=manual);
+// (2) Wecima2-aligned automatic (persistent killer never reset,
+// interceptor-first, host-default timeout, simple desktop headers
+// + Referer, homepage warm-up, via=killer); (3) plain fallback.
+version = 9
 
 android {
     namespace = "com.cimanow"

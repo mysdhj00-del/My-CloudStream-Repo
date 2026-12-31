@@ -144,22 +144,30 @@ object CimaNowHarvestUi {
             wv.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     // Auto-save once the catalog actually renders
-                    // (title no longer the challenge page) and the
-                    // clearance cookie exists; the confirm button
-                    // remains the manual guarantee.
+                    // (title no longer the challenge page AND real
+                    // catalog DOM present — v14: a landing page
+                    // title alone could save a bogus session).
                     val title = view?.title.orEmpty()
                     if (url != null && url.startsWith(SITE) &&
                         !title.contains("Just a moment", true) &&
                         !title.contains("ستوب!")
                     ) {
-                        catalogRendered = true
-                    }
-                    if (catalogRendered && harvest()) {
-                        Toast.makeText(
-                            ctx, "تم حفظ الجلسة ✓ أعد فتح الإضافة",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        runCatching { dialog.dismiss() }
+                        view?.evaluateJavascript(
+                            "!!document.querySelector(" +
+                                "'div.owl-body,article,.pagination')"
+                        ) { value ->
+                            if (value == "true") {
+                                catalogRendered = true
+                                if (harvest()) {
+                                    Toast.makeText(
+                                        ctx,
+                                        "تم حفظ الجلسة ✓ أعد فتح الإضافة",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                    runCatching { dialog.dismiss() }
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -80,7 +80,19 @@
 // (2) Wecima2-aligned automatic (persistent killer never reset,
 // interceptor-first, host-default timeout, simple desktop headers
 // + Referer, homepage warm-up, via=killer); (3) plain fallback.
-version = 9
+// v10 (2026-12-31): Mohamed ordered study of the Arabic-repo
+// addon; problem persisted on v9. Shipped-artifact study:
+// mehdigm-stream CimaNow v12 status 1 (pushed same day) has NO
+// CloudflareKiller in dex — direct native-WebView-UA fetch +
+// WebKit CookieManager sync + Referer /home/, and on 403 a
+// probed sticky SOCKS5 proxy pool. Our defects: desktop UA vs
+// native solver UA (clearance UA-bound), CookieManager never
+// read, Referer /, no alternate exit, killer-first + warm-up
+// extra challenged hits, hierarchical category URLs. v10
+// merges the proven route (TLS verification ON, no site
+// cookies via proxy — studied addon disables TLS, not merged),
+// flat categories, manual harvest kept first.
+version = 10
 
 android {
     namespace = "com.cimanow"

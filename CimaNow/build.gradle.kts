@@ -92,7 +92,17 @@
 // merges the proven route (TLS verification ON, no site
 // cookies via proxy — studied addon disables TLS, not merged),
 // flat categories, manual harvest kept first.
-version = 10
+// v11 (2026-12-31): v10 still failing; full-latitude order.
+// Defects: no fetch deadline (worst row past host patience),
+// HttpURLConnection vs studied OkHttp transport, narrow pool,
+// direct-block stranding, UA fallback cache, gear harvest
+// refusing non-cf_clearance passes, background solve proven
+// failing. Live routes: HTML/wp-json/mirrors/relay/reader/
+// archive walled or stale; RSS /feed/?category_name= passes
+// for every section. v11: OkHttp transport, hard deadlines,
+// SOCKS5+HTTP port-ranked pool, visible WebView render +
+// JS-fetch session, feed catalog fallback, gear one-tap fix.
+version = 11
 
 android {
     namespace = "com.cimanow"

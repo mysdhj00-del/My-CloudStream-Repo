@@ -38,7 +38,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * CimaNow v8 (2026-12-31): cimanow.cc (سيما ناو), built to the
+ * CimaNow v9 (2026-12-31): cimanow.cc (سيما ناو), built to the
  * Brestj/MovizLand/HotCima/Elif standing spec after the third-party
  * cimanow addon crashed on the user's CloudStream 4.9.0+ with a
  * NoSuchMethodError on the Episode constructor. This build uses only
@@ -203,6 +203,36 @@ import org.jsoup.nodes.Element
  * longer per-row budget. First paint stays fast on a healthy
  * network (plain first, 6 s); a challenged first row pays one
  * bounded solve instead of painting a DIAG card.
+ *
+ * v9 (2026-12-31): v8 on device still challenged — section DIAG
+ * أفلام أجنبية code=403 bytes=6109 state=CF-challenge
+ * via=challenged-cool title=Just a moment... and detail عروق
+ * الملح الحلقة 6 code=403 via=challenged-cool (phone). The
+ * background solve itself fails for this site on his network,
+ * while the Wecima2 interceptor pattern is proven on his phone.
+ * Diff vs Wecima2: Wecima2 uses ONE lazy killer for the process
+ * lifetime (never reset), interceptor on EVERY fetch (passthrough
+ * unless 403/503, so the first challenged response is solved with
+ * fresh state), no explicit timeout (host default), simple desktop
+ * headers + Referer, and a homepage warm-up through the killer.
+ * v8 instead plain-fetched first (repeated raw hits can escalate
+ * the challenge), reset the killer on every failure (discarding
+ * savedCookies), capped the solve at 45 s, and sent a mobile UA
+ * with sec-ch-ua client hints. Mirrors probed live 2026-12-31:
+ * cimanow.net/.tv/.online/www 301 to cimanow.cc (same CF zone),
+ * .live/.me/.info leave to other sites, .site is a parked 402 —
+ * no weaker mirror. Render relay egress also challenged
+ * (/relay/resolve on cimanow.cc -> diag code 403) — no catalog
+ * proxy route. v9 layers routes: (1) manual-pass harvest — the
+ * settings gear opens the site in a foreground WebView, Mohamed
+ * passes the check once, «تم — احفظ الجلسة» saves cf_clearance +
+ * the WebView's exact UA (clearance is UA+IP bound); plain fetches
+ * then reuse both (via=manual). (2) Wecima2-aligned automatic:
+ * persistent killer, interceptor-first site fetches, host-default
+ * timeout, simple desktop headers + Referer, homepage warm-up
+ * (via=killer). (3) plain fallback (via=plain). DIAG via= names
+ * the route that served or failed (challenged-manual /
+ * challenged-cool). Home stays lightened per his order.
  */
 class CimaNowProvider : MainAPI() {
     override var mainUrl = "https://cimanow.cc"
@@ -232,6 +262,7 @@ class CimaNowProvider : MainAPI() {
             maxOf(0L, (solveBlockedUntilMs - System.currentTimeMillis()) / 1000)
         fun solveAttemptCount(): Int = solveAttempts
         fun hasPersistedCookie(): Boolean = persistedCookie() != null
+        fun hasManualCookie(): Boolean = manualCookie() != null
         private const val SOLVE_COOLDOWN_MS = 60_000L
         // v8 home budget (19 content rows, lightened per Mohamed):
         // plain first 6 s, recovery solve from row 1 on phone.
@@ -279,6 +310,11 @@ class CimaNowProvider : MainAPI() {
         val seriesKeyByUrl =
             java.util.concurrent.ConcurrentHashMap<String, String>()
         private const val COOKIE_TTL_MS = 30 * 60 * 1000L
+        // v9 manual harvest: cf_clearance from a foreground WebView
+        // pass typically lives far longer than a killer harvest;
+        // 12 h TTL, then the gear pass is asked for again (DIAG
+        // via=challenged-manual names the expired state).
+        private const val MANUAL_COOKIE_TTL_MS = 12 * 60 * 60 * 1000L
         private const val SOLVED_UA =
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
@@ -292,7 +328,10 @@ class CimaNowProvider : MainAPI() {
         }
         private fun resetKiller() = synchronized(killerLock) { killer = null }
         private fun noteSolveFailed() {
-            resetKiller()
+            // v9 (Wecima2 alignment): the killer is process-lifetime
+            // and NEVER reset on failure — v8 reset it, discarding
+            // savedCookies, so every retry solved from zero state.
+            // Cooldown alone bounds the burns.
             solveBlockedUntilMs = System.currentTimeMillis() + SOLVE_COOLDOWN_MS
         }
         val isTv: Boolean by lazy {
@@ -307,16 +346,42 @@ class CimaNowProvider : MainAPI() {
             CloudStreamApp.context?.getSharedPreferences("cimanow_prefs", Context.MODE_PRIVATE)
         }.getOrNull()
         private fun persistCookie(cookie: String) {
+            // Never overwrite a manual harvest with a killer one:
+            // the manual clearance + exact UA pair is the proven
+            // route; a killer cookie without its WebView UA is not.
+            if (manualCookie() != null) return
             runCatching {
                 prefs()?.edit()?.putString("cf_cookie", cookie)
-                    ?.putLong("cf_cookie_ts", System.currentTimeMillis())?.apply()
+                    ?.putLong("cf_cookie_ts", System.currentTimeMillis())
+                    ?.putBoolean("cf_manual", false)?.apply()
             }
         }
         private fun persistedCookie(): String? {
             val p = prefs() ?: return null
             val ts = p.getLong("cf_cookie_ts", 0L)
-            if (ts == 0L || System.currentTimeMillis() - ts > COOKIE_TTL_MS) return null
+            val ttl = if (p.getBoolean("cf_manual", false)) {
+                MANUAL_COOKIE_TTL_MS
+            } else COOKIE_TTL_MS
+            if (ts == 0L || System.currentTimeMillis() - ts > ttl) return null
             return p.getString("cf_cookie", null)
+        }
+        /** v9: manually harvested clearance (gear WebView pass). */
+        fun manualCookie(): String? {
+            val p = prefs() ?: return null
+            if (!p.getBoolean("cf_manual", false)) return null
+            return persistedCookie()
+        }
+        /** Exact UA of the harvesting WebView (clearance is
+         *  UA-bound; plain fetches must present the same UA). */
+        fun manualUa(): String? {
+            if (manualCookie() == null) return null
+            return prefs()?.getString("cf_ua", null)?.ifBlank { null }
+        }
+        private fun clearManualCookie() {
+            runCatching {
+                prefs()?.edit()?.remove("cf_cookie")?.remove("cf_cookie_ts")
+                    ?.remove("cf_ua")?.remove("cf_manual")?.apply()
+            }
         }
         private fun persistSolvedClearance() {
             val cookies = killer?.savedCookies?.entries
@@ -356,86 +421,132 @@ class CimaNowProvider : MainAPI() {
         "Upgrade-Insecure-Requests" to "1"
     )
 
+    // v9 site headers, Wecima2-proven shape: simple desktop UA +
+    // Referer, no client hints. When a manual harvest exists its
+    // exact WebView UA replaces the desktop UA (cf_clearance is
+    // UA+IP bound — a mismatched UA re-challenges).
+    private fun siteHeaders(): Map<String, String> = mapOf(
+        "User-Agent" to (manualUa()
+            ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
+        "Accept-Language" to "ar,en;q=0.9",
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Referer" to "$mainUrl/"
+    )
+
     private data class SiteFetch(val code: Int, val text: String, val via: String, val finalUrl: String = "")
 
-    private suspend fun killerFetch(url: String, timeoutSec: Long): SiteFetch? {
+    @Volatile private var warmedUp = false
+
+    /** Wecima2 warm-up: one homepage visit through the killer per
+     *  process, so the first challenged response is solved with
+     *  fresh state and the clearance is cached before sections. */
+    private suspend fun warmUp() {
+        if (warmedUp || isTv || manualCookie() != null) return
+        warmedUp = true
+        runCatching {
+            app.get(mainUrl, headers = siteHeaders(), interceptor = currentKiller())
+        }
+    }
+
+    /** Automatic route (Wecima2-aligned): app.get + interceptor,
+     *  passthrough unless CF answers 403/503, then the killer
+     *  WebView-solves and retries with harvested clearance. No
+     *  explicit timeout — host default, as in Wecima2 (v8's 45 s
+     *  cap could kill a slow solve before clearance). */
+    private suspend fun killerFetch(url: String): SiteFetch? {
         synchronized(killerLock) { solveAttempts++ }
         val solved = runCatching {
-            val r = app.get(url, headers = browserHeaders, interceptor = currentKiller(), timeout = timeoutSec)
+            val r = app.get(url, headers = siteHeaders(), interceptor = currentKiller())
             Triple(r.code, r.text, r.url)
         }.getOrNull()
         if (solved != null && solved.first == 200 && !isChallengeText(solved.second)) {
             persistSolvedClearance()
-            // v7 solved mode: clearance harvested. Later plain
-            // fetches send the persisted cookie; if plain still
-            // challenges (clearance bound to the WebView UA), the
-            // killer path replays savedCookies and loads.
             solvedModeUntilMs = System.currentTimeMillis() + COOKIE_TTL_MS
-            return SiteFetch(solved.first, solved.second, "solved", solved.third)
+            return SiteFetch(solved.first, solved.second, "killer", solved.third)
         }
         return null
     }
 
     private suspend fun fetchSite(url: String, allowSolve: Boolean, plainTimeoutSec: Long = 10L): SiteFetch? {
-        // v7 plain bypass: clearance proven unusable by raw plain
-        // fetches (2+ plain challenges in solved mode) — go
-        // killer-first, one request per row instead of two.
-        // v8: also killer-first once plain is proven landing/
-        // challenged in this session; with 19 home rows the
-        // stronger recovery is affordable, and v7 still painted
-        // DIAG rows on Mohamed's phone.
-        if (allowSolve && (System.currentTimeMillis() < plainBypassUntilMs ||
-                System.currentTimeMillis() < plainProvenBadUntilMs) &&
-            System.currentTimeMillis() >= solveBlockedUntilMs
-        ) {
-            killerFetch(url, 45L)?.let { return it }
-            noteSolveFailed()
-            plainBypassUntilMs = 0L
-            plainProvenBadUntilMs = 0L
-            plainChallengeStreak = 0
-        }
-        val saved = persistedCookie()
-        val raw = rawFetch(url, (plainTimeoutSec * 1000).toInt())
-        val plain = raw?.let { Triple(it.code, it.text, it.finalUrl) }
-        if (plain != null && plain.first == 200 && !isChallengeText(plain.second)) {
-            plainChallengeStreak = 0
-            plainProvenBadUntilMs = 0L
-            return SiteFetch(plain.first, plain.second,
-                if (raw?.via == "cache") "cache"
-                else if (saved == null) "plain" else "plain+cookie", plain.third)
-        }
-        // v7: 403/503/429 are always solve-eligible, markers or
-        // not — a marker-less 403 used to return as http-error and
-        // no solve was ever attempted for that row.
-        if (plain != null && plain.first >= 400 &&
-            plain.first != 403 && plain.first != 503 && plain.first != 429 &&
-            !isChallengePage(plain.first, plain.second)
-        ) {
-            return SiteFetch(plain.first, plain.second, "plain", plain.third)
-        }
-        // v8: plain answered landing/challenge/403 — proven bad
-        // for this session; later fetches go killer-first.
-        plainProvenBadUntilMs = System.currentTimeMillis() + COOKIE_TTL_MS
-        if (!allowSolve) {
-            return plain?.let { SiteFetch(it.first, it.second, "challenged-nosolve", it.third) }
-        }
-        if (System.currentTimeMillis() < solveBlockedUntilMs) {
-            return plain?.let { SiteFetch(it.first, it.second, "challenged-cool", it.third) }
-        }
-        // ONE bounded solve attempt per call; ANY failure starts the
-        // cooldown so sequential sections never stack solve burns.
-        val solved = killerFetch(url, 45L)
-        if (solved != null) {
-            if (System.currentTimeMillis() < solvedModeUntilMs &&
-                ++plainChallengeStreak >= 2
-            ) {
-                plainBypassUntilMs =
-                    System.currentTimeMillis() + COOKIE_TTL_MS
+        val manual = manualCookie()
+        if (manual != null) {
+            // Route 1 (guaranteed fallback): manually harvested
+            // clearance + exact WebView UA on a plain fetch.
+            val raw = rawFetch(url, (plainTimeoutSec * 1000).toInt())
+            if (raw != null && raw.code == 200 && !isChallengeText(raw.text)) {
+                plainChallengeStreak = 0
+                plainProvenBadUntilMs = 0L
+                return SiteFetch(raw.code, raw.text,
+                    if (raw.via == "cache") "cache" else "manual", raw.finalUrl)
             }
-            return solved
+            if (raw != null && raw.code >= 400 && raw.code != 403 &&
+                raw.code != 503 && raw.code != 429 &&
+                !isChallengePage(raw.code, raw.text)
+            ) {
+                return SiteFetch(raw.code, raw.text, "manual", raw.finalUrl)
+            }
+            // Clearance expired/rejected: drop it so the next DIAG
+            // and the gear status ask for a fresh pass, then fall
+            // through to the automatic route for this call.
+            clearManualCookie()
+            if (!allowSolve) {
+                return raw?.let { SiteFetch(it.code, it.text, "challenged-manual", it.finalUrl) }
+            }
+            if (System.currentTimeMillis() < solveBlockedUntilMs) {
+                return raw?.let { SiteFetch(it.code, it.text, "challenged-manual", it.finalUrl) }
+            }
+            val solved = killerFetch(url)
+            if (solved != null) return solved
+            noteSolveFailed()
+            return raw?.let { SiteFetch(it.code, it.text, "challenged-manual", it.finalUrl) }
         }
-        noteSolveFailed()
-        return plain?.let { SiteFetch(it.first, it.second, "challenged", it.third) }
+        if (allowSolve) {
+            // Route 2 (automatic, Wecima2-aligned): interceptor
+            // first — no repeated raw hits escalating the
+            // challenge before the solver ever runs.
+            if (System.currentTimeMillis() >= solveBlockedUntilMs) {
+                warmUp()
+                val solved = killerFetch(url)
+                if (solved != null) {
+                    plainChallengeStreak = 0
+                    plainProvenBadUntilMs = 0L
+                    return solved
+                }
+                noteSolveFailed()
+            }
+            // Route 3: plain fallback (healthy network / killer
+            // down). A plain success clears the proven-bad flag.
+            val raw = rawFetch(url, (plainTimeoutSec * 1000).toInt())
+            if (raw != null && raw.code == 200 && !isChallengeText(raw.text)) {
+                plainChallengeStreak = 0
+                plainProvenBadUntilMs = 0L
+                return SiteFetch(raw.code, raw.text,
+                    if (raw.via == "cache") "cache"
+                    else if (persistedCookie() == null) "plain" else "plain+cookie",
+                    raw.finalUrl)
+            }
+            if (raw != null && raw.code >= 400 && raw.code != 403 &&
+                raw.code != 503 && raw.code != 429 &&
+                !isChallengePage(raw.code, raw.text)
+            ) {
+                return SiteFetch(raw.code, raw.text, "plain", raw.finalUrl)
+            }
+            plainProvenBadUntilMs = System.currentTimeMillis() + COOKIE_TTL_MS
+            return raw?.let {
+                SiteFetch(it.code, it.text,
+                    if (System.currentTimeMillis() < solveBlockedUntilMs) {
+                        "challenged-cool"
+                    } else "challenged", it.finalUrl)
+            }
+        }
+        // No-solve path (TV home): plain only, as before.
+        val raw = rawFetch(url, (plainTimeoutSec * 1000).toInt())
+        if (raw != null && raw.code == 200 && !isChallengeText(raw.text)) {
+            return SiteFetch(raw.code, raw.text,
+                if (raw.via == "cache") "cache" else "plain", raw.finalUrl)
+        }
+        return raw?.let { SiteFetch(it.code, it.text, "challenged-nosolve", it.finalUrl) }
     }
 
     private fun asciiUrl(url: String): String {
@@ -478,12 +589,18 @@ class CimaNowProvider : MainAPI() {
                 conn.connectTimeout = timeoutMs
                 conn.readTimeout = timeoutMs
                 conn.instanceFollowRedirects = false
-                for ((k, v) in browserHeaders) conn.setRequestProperty(k, v)
+                val hdrs = if (current.contains("cimanow.cc")) {
+                    siteHeaders()
+                } else browserHeaders
+                for ((k, v) in hdrs) conn.setRequestProperty(k, v)
                 // v7: every plain fetch carries the session cookie
                 // jar (Set-Cookie captured from earlier plain
                 // responses) merged with the persisted clearance.
                 val jar = HashMap(cookieJar)
-                persistedCookie()?.split(";")?.forEach { part ->
+                val persisted = if (current.contains("cimanow.cc")) {
+                    persistedCookie()
+                } else null
+                persisted?.split(";")?.forEach { part ->
                     val kv = part.trim().split("=", limit = 2)
                     if (kv.size == 2) jar[kv[0].trim()] = kv[1].trim()
                 }
@@ -628,7 +745,7 @@ class CimaNowProvider : MainAPI() {
             out += cat("مسلسلات-تركية-مدبلجة-$y") to "مسلسلات تركية مدبلجة $y"
         }
         for (y in 2026 downTo 2017) out += cat("رمضان-$y") to "مسلسلات رمضان $y"
-        out += diagData to "تشخيص CimaNow v8"
+        out += diagData to "تشخيص CimaNow v9"
         return out
     }
 
@@ -815,8 +932,9 @@ class CimaNowProvider : MainAPI() {
         val contentSections = mainPage.filter { it.data != diagData }
         val recorded = contentSections.count { diagRecords.containsKey(it.data) }
         cards += diagCard(
-            "تشخيص CimaNow v8 | جلسة | records=$recorded/${contentSections.size} | " +
+            "تشخيص CimaNow v9 | جلسة | records=$recorded/${contentSections.size} | " +
                 "dev=${if (isTv) "TV" else "PH"} | cookie=${if (hasPersistedCookie()) "yes" else "no"} | " +
+                "manual=${if (hasManualCookie()) "yes" else "no"} | " +
                 "cooldown=${cooldownRemainingSec()}s | solves=${solveAttemptCount()} | " +
                 "firstRow=${if (firstRowElapsedMs < 0) "?" else "${firstRowElapsedMs / 1000}s"} | " +
                 "consecFail=$homeConsecFail | solvedMode=${if (System.currentTimeMillis() < solvedModeUntilMs) "on" else "off"}",
@@ -952,7 +1070,7 @@ class CimaNowProvider : MainAPI() {
             val sectionIndex = mainPage.filter { it.data != diagData }
                 .indexOfFirst { it.data == request.data }
             val diag = diagCard(
-                "تشخيص CimaNow v8 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص CimaNow v9 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
                 sectionIndex
             )
             return newHomePageResponse(request.name, listOf(diag), false)
@@ -1060,7 +1178,7 @@ class CimaNowProvider : MainAPI() {
             val contentSections = mainPage.filter { it.data != diagData }
             val plotText = if (index < 0) {
                 val recorded = contentSections.count { diagRecords.containsKey(it.data) }
-                "تشخيص CimaNow v8 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
+                "تشخيص CimaNow v9 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\ncookie=${if (hasPersistedCookie()) "yes" else "no"}\n" +
                     "cooldown=${cooldownRemainingSec()}s\nsolves=${solveAttemptCount()}\n" +
                     "mainUrl=$mainUrl"
@@ -1070,13 +1188,13 @@ class CimaNowProvider : MainAPI() {
                 if (section == null || rec == null) {
                     "pending | no fetch recorded | ${section?.name ?: "?"}"
                 } else {
-                    "تشخيص CimaNow v8 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
+                    "تشخيص CimaNow v9 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
                         "parsed=${rec.parsed}\nfresh=${rec.fresh}\nstate=${rec.state}\n" +
                         "via=${rec.via}\ntitle=${rec.title}\nerror=${rec.error}\n" +
                         "elapsed=${rec.elapsedMs}ms\nurl=${section.data}"
                 }
             }
-            return diagLoadPage(url, "تشخيص CimaNow v8", plotText)
+            return diagLoadPage(url, "تشخيص CimaNow v9", plotText)
         }
         // v5: reopening a collected series is instant (30 min cache).
         seriesKeyByUrl[url]?.let { key ->
@@ -1102,7 +1220,7 @@ class CimaNowProvider : MainAPI() {
         val fetch = fetchSite(url, allowSolve = true, plainTimeoutSec = 6L)
         if (fetch == null || fetch.code != 200 || isChallengeText(fetch.text)) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v8 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v9 | تعذر فتح التفاصيل",
                 "code=${fetch?.code ?: -1}\nvia=${fetch?.via ?: "null"}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
@@ -1116,7 +1234,7 @@ class CimaNowProvider : MainAPI() {
             title.contains("عندما يكون للمشاهدة")
         ) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v8 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v9 | تعذر فتح التفاصيل",
                 "no title (landing fallback?)\ndev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
         }
@@ -1487,7 +1605,7 @@ class CimaNowProvider : MainAPI() {
                 episodes
             ) {
                 posterUrl = poster; this.year = year
-                this.plot = "تشخيص CimaNow v8 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
+                this.plot = "تشخيص CimaNow v9 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
                     (plot?.let { "\n$it" } ?: "")
                 this.recommendations = recommendations
                 trailers = trailerFor(displayTitle, isSeries = true, siteTrailer = siteTrailer)
@@ -2033,8 +2151,8 @@ class CimaNowProvider : MainAPI() {
                         // carry the token.
                         val viaFreex = runCatching {
                             val r = app.get(
-                                freex, headers = browserHeaders,
-                                interceptor = currentKiller(), timeout = 70
+                                freex, headers = siteHeaders(),
+                                interceptor = currentKiller()
                             )
                             r.code to r.text to r.url
                         }.getOrNull()
@@ -2255,8 +2373,8 @@ class CimaNowProvider : MainAPI() {
     ) {
         callback(
             newExtractorLink(
-                source = "DEBUG CimaNow v8 | $info",
-                name = "DEBUG CimaNow v8 | $info",
+                source = "DEBUG CimaNow v9 | $info",
+                name = "DEBUG CimaNow v9 | $info",
                 url = "https://127.0.0.1/cimanow-debug.m3u8",
                 type = ExtractorLinkType.M3U8
             ) {

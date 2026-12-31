@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -15,7 +17,7 @@ import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 
 /**
- * CimaNow v10 manual-pass harvest (YouTube YtAuthUi pattern): the
+ * CimaNow v11 manual-pass harvest (YouTube YtAuthUi pattern): the
  * background Cloudflare solve fails for cimanow.cc on the user's
  * phone (v8 DIAG: code=403 via=challenged-cool, «Just a moment...»),
  * so the settings gear opens the site in a FOREGROUND WebView.
@@ -47,21 +49,21 @@ object CimaNowHarvestUi {
                     "الحالة: جلسة محفوظة ✓\nالإضافة تستخدم تجاوز التحقق الذي مررت به. " +
                         "إذا عادت بطاقات التشخيص، افتح الموقع هنا ومرّ بالتحقق مجددًا ثم احفظ."
                 } else {
-                    "الحالة: لا جلسة محفوظة.\nالموقع يوقف الإضافة بتحقق Cloudflare. " +
-                        "اضغط «فتح الموقع» ومرّ بالتحقق مرة واحدة بنفسك حتى تظهر الأفلام، " +
-                        "ثم اضغط «تم — احفظ الجلسة»."
+                    "الموقع يوقف الإضافة بتحقق Cloudflare. الصفحة تحت تفتح " +
+                        "الآن: مرّ بالتحقق مرة واحدة بنفسك حتى تظهر الأفلام، " +
+                        "وستُحفظ الجلسة تلقائيًا."
                 }
             }
             layout.addView(status)
 
             val btnConfirm = Button(ctx).apply {
                 text = "تم — احفظ الجلسة"
-                visibility = android.view.View.GONE
+                visibility = android.view.View.VISIBLE
             }
             layout.addView(btnConfirm)
             val hint = TextView(ctx).apply {
-                text = "انتظر حتى تظهر بوسترات الأفلام في الصفحة تحت، ثم اضغط «تم — احفظ الجلسة»."
-                visibility = android.view.View.GONE
+                text = "انتظر حتى تظهر بوسترات الأفلام في الصفحة تحت — الحفظ تلقائي، أو اضغط «تم — احفظ الجلسة»."
+                visibility = android.view.View.VISIBLE
             }
             layout.addView(hint)
 
@@ -70,6 +72,21 @@ object CimaNowHarvestUi {
             val wv = WebView(ctx)
             wv.settings.javaScriptEnabled = true
             wv.settings.domStorageEnabled = true
+            @Suppress("DEPRECATION")
+            wv.settings.databaseEnabled = true
+            wv.settings.useWideViewPort = true
+            wv.settings.loadWithOverviewMode = true
+            // v11: chrome-compatible UA (strip «; wv»/«Version/4.0»
+            // markers — mehdigm gateway lesson). The saved UA is
+            // this exact string, so clearance replay matches.
+            runCatching {
+                val raw = WebSettings.getDefaultUserAgent(ctx)
+                wv.settings.userAgentString = raw
+                    .replace("; wv", "")
+                    .replace(Regex("""Version/\d+\.\d+\s+"""), "")
+                    .replace(Regex("""\s+"""), " ").trim()
+            }
+            wv.webChromeClient = WebChromeClient()
             runCatching {
                 CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
             }
@@ -82,7 +99,7 @@ object CimaNowHarvestUi {
             wv.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 1100
             )
-            wv.visibility = android.view.View.GONE
+            wv.visibility = android.view.View.VISIBLE
             layout.addView(wv)
 
             val dialog = AlertDialog.Builder(ctx)
@@ -101,11 +118,20 @@ object CimaNowHarvestUi {
                 .setNegativeButton("إغلاق", null)
                 .create()
 
+            var catalogRendered = false
             fun harvest(): Boolean {
                 val cookie = runCatching {
                     CookieManager.getInstance().getCookie(SITE) ?: ""
                 }.getOrDefault("")
-                if (!cookie.contains("cf_clearance")) return false
+                // v11 defect fix: a pass may set only session
+                // cookies (no cf_clearance) — v10 refused to save
+                // it forever. Catalog rendered + any cookie saves;
+                // provider validates on first fetch and clears on
+                // challenge.
+                if (cookie.isBlank()) return false
+                if (!cookie.contains("cf_clearance") &&
+                    !catalogRendered
+                ) return false
                 prefs.edit()
                     .putString("cf_cookie", cookie)
                     .putLong("cf_cookie_ts", System.currentTimeMillis())
@@ -124,8 +150,11 @@ object CimaNowHarvestUi {
                     val title = view?.title.orEmpty()
                     if (url != null && url.startsWith(SITE) &&
                         !title.contains("Just a moment", true) &&
-                        harvest()
+                        !title.contains("ستوب!")
                     ) {
+                        catalogRendered = true
+                    }
+                    if (catalogRendered && harvest()) {
                         Toast.makeText(
                             ctx, "تم حفظ الجلسة ✓ أعد فتح الإضافة",
                             Toast.LENGTH_LONG
@@ -160,16 +189,12 @@ object CimaNowHarvestUi {
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.MATCH_PARENT
                 )
+                // v11: load immediately — gear tap is the only
+                // tap before the check itself.
+                wv.requestFocusFromTouch()
+                wv.loadUrl(PASS_URL)
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                     .setOnClickListener {
-                        status.visibility = android.view.View.GONE
-                        btnConfirm.visibility = android.view.View.VISIBLE
-                        hint.visibility = android.view.View.VISIBLE
-                        wv.visibility = android.view.View.VISIBLE
-                        dialog.window?.clearFlags(
-                            WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
-                        )
-                        wv.requestFocusFromTouch()
                         wv.loadUrl(PASS_URL)
                     }
             }

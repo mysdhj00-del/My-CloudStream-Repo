@@ -15,7 +15,7 @@ import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 
 /**
- * CimaNow v9 manual-pass harvest (YouTube YtAuthUi pattern): the
+ * CimaNow v10 manual-pass harvest (YouTube YtAuthUi pattern): the
  * background Cloudflare solve fails for cimanow.cc on the user's
  * phone (v8 DIAG: code=403 via=challenged-cool, «Just a moment...»),
  * so the settings gear opens the site in a FOREGROUND WebView.
@@ -29,8 +29,9 @@ object CimaNowHarvestUi {
     private const val SITE = "https://cimanow.cc"
     // A catalog page (the landing / is marketing and may not carry
     // the same challenge); passing here clears the whole host.
+    // v10: flat category shape (working-addon proven).
     private const val PASS_URL =
-        "https://cimanow.cc/category/%D8%A7%D9%84%D8%A7%D9%81%D9%84%D8%A7%D9%85/" +
+        "https://cimanow.cc/category/" +
             "%D8%A7%D9%81%D9%84%D8%A7%D9%85-%D8%A7%D8%AC%D9%86%D8%A8%D9%8A%D8%A9/"
 
     fun show(ctx: Context, prefs: SharedPreferences) {

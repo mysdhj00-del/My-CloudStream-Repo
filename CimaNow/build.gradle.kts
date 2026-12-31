@@ -106,7 +106,10 @@
 // grey feed rows, overlay bleed). Solve/render every home row,
 // anti-VPN warning marker, zero-card retry, alpha-0 render
 // container, keyless IMDb posters for feed cards.
-version = 12
+// v13 (2026-12-31): panel consensus — home feed-first +
+// local cache, killer/SOCKS5/permanent overlay deleted,
+// visible WebView session only on title tap.
+version = 13
 
 android {
     namespace = "com.cimanow"

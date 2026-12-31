@@ -41,7 +41,19 @@
 // raw HttpURLConnection), merge deadline 30 s, session caches
 // (page text 5 min, collected series 30 min), home fetch-ahead
 // capped, trailer fetch capped. Completeness/grouping unchanged.
-version = 5
+// v6 (2026-12-31): panel consensus + investigation mechanism. v5 still
+// slow; الكبير اوى from Ramadan showed one season eps 13-30. Proven
+// gates zeroing search pages 2-6: merge deadline set before page 1
+// (solve burn ate it), challenged parallel batch dropped silently,
+// in-order future await discarding completed batch-mates, pager regex
+// vs WP &#038;page= escaping, partial/landing cache poisoning. Fixes:
+// deadline after page 1, sequential retry of failed batch pages,
+// harvest completed futures first, pager from DOM anchors, cache only
+// complete/cleanly-exhausted, never cache landing/errors. Panel:
+// parallelism cap 4, progressive loadLinks emission, 8 s per-server
+// dig budget, canonical hierarchical category URLs (27 categories,
+// sitemap census) skipping one redirect per home row. Sections stay 141.
+version = 6
 
 android {
     namespace = "com.cimanow"

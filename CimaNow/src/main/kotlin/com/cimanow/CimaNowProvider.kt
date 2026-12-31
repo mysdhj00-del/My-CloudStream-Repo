@@ -295,10 +295,25 @@ import org.jsoup.nodes.Element
  * (10/page, paged) — feed catalog fallback. v11 layers: manual
  * (gear fixed) -> direct OkHttp -> probed sticky SOCKS5+HTTP
  * exit pool (port-ranked, deadline-bounded) -> visible WebView
- * render (alpha 0.01 pass-through, chrome-compatible UA, JS-fetch
+ * render (alpha 0 pass-through, chrome-compatible UA, JS-fetch
  * session after pass) -> killer (deadline-capped) -> feed
  * fallback -> DIAG via= naming the route. Hard deadline per
  * fetchSite call; TLS verification stays ON.
+ *
+ * v12 (2026-12-31): v11 partial on device — الأكثر مشاهدة real
+ * posters, أفلام أجنبية/عربية grey feed cards, render overlay
+ * text bleeding through («لا جديد نفس المشكلة»). Divergence:
+ * solve/render was allowed only on home call 1, so once the
+ * render session hit the site anti-VPN warning (not in the
+ * challenge markers, parsed zero cards) later rows had no
+ * fresh render/killer attempt and fell to poster-less feed.
+ * v12: solve/render allowed on every home row (cooldowns and
+ * hard deadlines still bound burns), anti-VPN warning is a
+ * challenge marker, zero-card 200 retries once without
+ * advancing the cursor, render container alpha=0 with images
+ * off (no bleed), render JS fetches paced, and feed cards get
+ * keyless IMDb-suggestion posters (exact title + year match,
+ * m.media-amazon.com) so the feed fallback is never grey.
  */
 class CimaNowProvider : MainAPI() {
     override var mainUrl = "https://cimanow.cc"
@@ -446,6 +461,10 @@ class CimaNowProvider : MainAPI() {
         @Volatile var renderWebView: WebView? = null
         @Volatile var renderContainer: FrameLayout? = null
         @Volatile var feedOk: Boolean = false
+        // v12: keyless poster lookup cache (feed cards).
+        val posterCache =
+            java.util.concurrent.ConcurrentHashMap<String, String>()
+        @Volatile var lastRenderFetchMs: Long = 0L
         @Volatile var lastFeedVia: String = "none"
 
         private fun currentKiller(): CloudflareKiller {
@@ -529,6 +548,12 @@ class CimaNowProvider : MainAPI() {
                 text.contains("Attention Required", true) ||
                 text.contains("ستوب!") ||
                 text.contains("المخرج عايز كدة") ||
+                // v12: site anti-VPN warning interstitial (bled
+                // through the render overlay on device, parsed
+                // zero cards, was accepted as valid HTML).
+                text.contains("السيرفر شافك") ||
+                text.contains("اقفل الـ VPN") ||
+                text.contains("VPN أو بطل") ||
                 // v7: the landing fallback is a soft-block shape.
                 // A 200 landing page accepted as success parsed zero
                 // cards and never triggered a solve, so every home
@@ -887,7 +912,7 @@ class CimaNowProvider : MainAPI() {
 
     // ── v11 visible WebView render route ─────────────────────
     // Background killer solve is proven failing for this site
-    // (v6-v10). A real visible WebView (alpha 0.01 full-screen
+    // (v6-v10). A real visible WebView (alpha 0 full-screen
     // pass-through container, mehdigm gateway precedent) runs
     // Chromium's visibility/rAF observers like the phone
     // browser; after one pass, same-origin JS fetch inside the
@@ -930,7 +955,7 @@ class CimaNowProvider : MainAPI() {
                         ev: android.view.MotionEvent?
                     ): Boolean = false
                 }.apply {
-                    alpha = 0.01f
+                    alpha = 0.0f
                     visibility = View.VISIBLE
                     isFocusable = false
                     isFocusableInTouchMode = false
@@ -949,7 +974,7 @@ class CimaNowProvider : MainAPI() {
                 wv.settings.databaseEnabled = true
                 wv.settings.useWideViewPort = true
                 wv.settings.loadWithOverviewMode = true
-                wv.settings.loadsImagesAutomatically = true
+                wv.settings.loadsImagesAutomatically = false
                 wv.settings.userAgentString = chromeUa()
                 runCatching {
                     CookieManager.getInstance()
@@ -1012,8 +1037,14 @@ class CimaNowProvider : MainAPI() {
         if (Looper.myLooper() == Looper.getMainLooper()) return null
         val wv = ensureRenderSession() ?: return null
         renderAttempts++
-        // Proven session: JS fetch same-origin first.
+        // Proven session: JS fetch same-origin first. Paced:
+        // rapid same-origin fetches trip the site anti-VPN /
+        // automation warning (v12 device evidence).
         if (System.currentTimeMillis() < renderOkUntilMs) {
+            val paceWait = lastRenderFetchMs + 1_200L -
+                System.currentTimeMillis()
+            if (paceWait > 0) Thread.sleep(minOf(paceWait, 1_200L))
+            lastRenderFetchMs = System.currentTimeMillis()
             val jsUrl = JSONArray().put(asciiUrl(url)).toString()
                 .removePrefix("[").removeSuffix("]")
             evalJs(
@@ -1379,7 +1410,7 @@ class CimaNowProvider : MainAPI() {
             out += cat("مسلسلات-تركية-مدبلجة-$y") to "مسلسلات تركية مدبلجة $y"
         }
         for (y in 2026 downTo 2017) out += cat("رمضان-$y") to "مسلسلات رمضان $y"
-        out += diagData to "تشخيص CimaNow v11"
+        out += diagData to "تشخيص CimaNow v12"
         return out
     }
 
@@ -1614,7 +1645,84 @@ class CimaNowProvider : MainAPI() {
             }.toList()
     }
 
+    /** v12 keyless poster for a feed card: IMDb suggestion
+     *  endpoint (no key), exact normalized title match, year
+     *  must agree when the card carries one. Query prefers the
+     *  Latin title inside the slug (foreign films), else the
+     *  cleaned Arabic title. Poster host m.media-amazon.com
+     *  verified live 200 image/jpeg, no referer needed.
+     *  Returns null on any miss — never a wrong poster. */
+    private fun lookupPoster(title: String, link: String): String? {
+        val year = Regex("""(19|20)\d{2}""").find(title)?.value
+        val slug = runCatching {
+            java.net.URLDecoder.decode(
+                link.trim('/').substringAfterLast('/'), "UTF-8"
+            )
+        }.getOrDefault("")
+        val latin = slug.split('-').filter {
+            it.matches(Regex("[A-Za-z0-9']+"))
+        }.joinToString(" ").trim()
+        val arabic = stripSeriesTitle(title)
+            .replace(Regex("""\s+(19|20)\d{2}\s*$"""), "").trim()
+        val query = when {
+            latin.length >= 3 -> latin
+            arabic.isNotBlank() -> arabic
+            else -> return null
+        }
+        val cacheKey = normKey(query) + "|" + (year ?: "")
+        posterCache[cacheKey]?.let { return it }
+        val url = "https://v3.sg.media-imdb.com/suggestion/x/" +
+            java.net.URLEncoder.encode(query.lowercase(), "UTF-8")
+                .replace("+", "%20") + ".json"
+        val fetch = rawFetch(url, 5_000, forceDirect = true)
+            ?: return null
+        if (fetch.code != 200) return null
+        val arr = runCatching {
+            org.json.JSONObject(fetch.text).optJSONArray("d")
+        }.getOrNull() ?: return null
+        val want = normKey(query)
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val name = o.optString("l")
+            if (normKey(name) != want) continue
+            val y = o.optInt("y", -1)
+            if (year != null && y > 0 &&
+                kotlin.math.abs(y - year.toInt()) > 1
+            ) continue
+            val img = o.optJSONObject("i")
+                ?.optString("imageUrl")?.ifBlank { null }
+                ?: continue
+            posterCache[cacheKey] = img
+            return img
+        }
+        return null
+    }
+
+    /** Resolve feed posters in parallel, bounded ~7 s total;
+     *  misses stay null (grey) rather than blocking the row. */
+    private fun feedPosters(items: List<FeedItem>): Map<String, String> {
+        val futures = items.take(18).map { item ->
+            item.link to fetchPool.submit(
+                java.util.concurrent.Callable {
+                    lookupPoster(item.title, item.link)
+                }
+            )
+        }
+        val out = HashMap<String, String>()
+        val waitUntil = System.currentTimeMillis() + 7_000L
+        for ((link, f) in futures) {
+            val remaining = waitUntil - System.currentTimeMillis()
+            if (remaining <= 0) break
+            val poster = runCatching {
+                f.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }.getOrNull()
+            if (poster != null) out[link] = poster
+        }
+        return out
+    }
+
     private fun feedCards(items: List<FeedItem>): List<SearchResponse> {
+        val posters = feedPosters(items)
         val out = mutableListOf<SearchResponse>()
         val posterIndexByKey = HashMap<String, Int>()
         for (item in items) {
@@ -1626,7 +1734,9 @@ class CimaNowProvider : MainAPI() {
                 } || (item.title.startsWith("مسلسل") ||
                     item.title.startsWith("برنامج"))
             if (!isSeries) {
-                out += buildCard(item.title, item.link, null, null, false)
+                out += buildCard(
+                    item.title, item.link, posters[item.link], null, false
+                )
                 continue
             }
             val core = stripSeriesTitle(item.title).ifBlank { item.title }
@@ -1634,7 +1744,7 @@ class CimaNowProvider : MainAPI() {
             if (!posterIndexByKey.containsKey(key)) {
                 posterIndexByKey[key] = out.size
                 out += buildCard(
-                    core, item.link, null, null, true,
+                    core, item.link, posters[item.link], null, true,
                     animeHint = isAnimeTitle(item.title)
                 )
             }
@@ -1678,7 +1788,7 @@ class CimaNowProvider : MainAPI() {
         val contentSections = mainPage.filter { it.data != diagData }
         val recorded = contentSections.count { diagRecords.containsKey(it.data) }
         cards += diagCard(
-            "تشخيص CimaNow v11 | جلسة | records=$recorded/${contentSections.size} | " +
+            "تشخيص CimaNow v12 | جلسة | records=$recorded/${contentSections.size} | " +
                 "dev=${if (isTv) "TV" else "PH"} | cookie=${if (hasPersistedCookie()) "yes" else "no"} | " +
                 "manual=${if (hasManualCookie()) "yes" else "no"} | " +
                 "cooldown=${cooldownRemainingSec()}s | solves=${solveAttemptCount()} | " +
@@ -1724,7 +1834,11 @@ class CimaNowProvider : MainAPI() {
                 homeLastCallMs = t0
                 homeCalls++
                 callIndex = homeCalls
-                allowHomeSolve = !isTv && callIndex == HOME_SOLVE_MIN_CALL
+                // v12: solve/render on EVERY row — v11 allowed
+                // it only on call 1, so a session dying at row 3
+                // stranded all later rows on grey feed cards.
+                // Cooldowns + hard deadlines bound the burns.
+                allowHomeSolve = !isTv
             }
             if (page <= 1) SectionState().also { sectionStates[request.data] = it }
             else sectionStates.getOrPut(request.data) { SectionState().apply { nextSitePage = page } }
@@ -1751,9 +1865,9 @@ class CimaNowProvider : MainAPI() {
                     plainTimeoutSec = HOME_PLAIN_TIMEOUT_SEC,
                     // v11 hard row deadline: first row may pay
                     // harvest/render once; later rows stay light.
-                    deadlineMs = t0 + if (page <= 1 && callIndex <= 1) {
+                    deadlineMs = t0 + if (page <= 1 && callIndex <= 2) {
                         35_000L
-                    } else 20_000L
+                    } else 25_000L
                 )
                 fetches++
                 if (fetch == null) break
@@ -1761,11 +1875,20 @@ class CimaNowProvider : MainAPI() {
                 lastBytes = fetch.text.toByteArray(Charsets.UTF_8).size
                 lastTitle = pageTitleOf(fetch.text)
                 if (fetch.code != 200 || isChallengeText(fetch.text)) break
+                val doc = Jsoup.parse(fetch.text, request.data)
+                val cards = parseCards(doc)
+                if (cards.isEmpty()) {
+                    // v12: 200 with zero cards = warning/soft-block
+                    // shape. Do not advance the cursor; kill the
+                    // render session that served it and retry once
+                    // through the remaining routes.
+                    renderOkUntilMs = 0L
+                    if (fetches < maxFetches) continue
+                    break
+                }
                 // v7: cursor advances only on a real content page;
                 // a failed fetch must not skip a site page.
                 state.nextSitePage = sitePage + 1
-                val doc = Jsoup.parse(fetch.text, request.data)
-                val cards = parseCards(doc)
                 parsedTotal += cards.size
                 var freshHere = 0
                 for (card in cards) {
@@ -1858,7 +1981,7 @@ class CimaNowProvider : MainAPI() {
             val sectionIndex = mainPage.filter { it.data != diagData }
                 .indexOfFirst { it.data == request.data }
             val diag = diagCard(
-                "تشخيص CimaNow v11 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
+                "تشخيص CimaNow v12 | ${request.name} | code=$lastCode | via=$lastVia | dev=${if (isTv) "TV" else "PH"}",
                 sectionIndex
             )
             return newHomePageResponse(request.name, listOf(diag), false)
@@ -1895,6 +2018,17 @@ class CimaNowProvider : MainAPI() {
         }
         val doc = Jsoup.parse(fetch.text, url)
         val cards = parseCards(doc)
+        if (cards.isEmpty()) {
+            // v12: zero-card 200 (warning shape) -> feed search.
+            renderOkUntilMs = 0L
+            val items = runCatching {
+                feedItems("s=$q&paged=$page")
+            }.getOrDefault(emptyList())
+            if (items.isNotEmpty()) {
+                return feedCards(items)
+                    .toNewSearchResponseList(items.size >= 10)
+            }
+        }
         val hasNext = cards.isNotEmpty() && hasNextPage(doc, page)
         return cards.toNewSearchResponseList(hasNext)
     }
@@ -1979,7 +2113,7 @@ class CimaNowProvider : MainAPI() {
             val contentSections = mainPage.filter { it.data != diagData }
             val plotText = if (index < 0) {
                 val recorded = contentSections.count { diagRecords.containsKey(it.data) }
-                "تشخيص CimaNow v11 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
+                "تشخيص CimaNow v12 | جلسة\nrecords=$recorded/${contentSections.size}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\ncookie=${if (hasPersistedCookie()) "yes" else "no"}\n" +
                     "cooldown=${cooldownRemainingSec()}s\nsolves=${solveAttemptCount()}\n" +
                     "proxy=${proxyCount()} directBlocked=${directBlockedSec()}s\n" +
@@ -1990,13 +2124,13 @@ class CimaNowProvider : MainAPI() {
                 if (section == null || rec == null) {
                     "pending | no fetch recorded | ${section?.name ?: "?"}"
                 } else {
-                    "تشخيص CimaNow v11 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
+                    "تشخيص CimaNow v12 | ${rec.name}\ncode=${rec.code}\nbytes=${rec.bytes}\n" +
                         "parsed=${rec.parsed}\nfresh=${rec.fresh}\nstate=${rec.state}\n" +
                         "via=${rec.via}\ntitle=${rec.title}\nerror=${rec.error}\n" +
                         "elapsed=${rec.elapsedMs}ms\nurl=${section.data}"
                 }
             }
-            return diagLoadPage(url, "تشخيص CimaNow v11", plotText)
+            return diagLoadPage(url, "تشخيص CimaNow v12", plotText)
         }
         // v5: reopening a collected series is instant (30 min cache).
         seriesKeyByUrl[url]?.let { key ->
@@ -2079,7 +2213,7 @@ class CimaNowProvider : MainAPI() {
                 }
             }
             return diagLoadPage(
-                url, "تشخيص CimaNow v11 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v12 | تعذر فتح التفاصيل",
                 "code=${fetch?.code ?: -1}\nvia=${fetch?.via ?: "null"}\n" +
                     "dev=${if (isTv) "TV" else "PH"}\nurl=$url\n" +
                     "جرّب ترس ⚙ الإضافة: مرّر تحقق الموقع مرة واحدة " +
@@ -2095,7 +2229,7 @@ class CimaNowProvider : MainAPI() {
             title.contains("عندما يكون للمشاهدة")
         ) {
             return diagLoadPage(
-                url, "تشخيص CimaNow v11 | تعذر فتح التفاصيل",
+                url, "تشخيص CimaNow v12 | تعذر فتح التفاصيل",
                 "no title (landing fallback?)\ndev=${if (isTv) "TV" else "PH"}\nurl=$url"
             )
         }
@@ -2466,7 +2600,7 @@ class CimaNowProvider : MainAPI() {
                 episodes
             ) {
                 posterUrl = poster; this.year = year
-                this.plot = "تشخيص CimaNow v11 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
+                this.plot = "تشخيص CimaNow v12 | لم تُجمع الحلقات من صفحة المسلسل ولا البحث" +
                     (plot?.let { "\n$it" } ?: "")
                 this.recommendations = recommendations
                 trailers = trailerFor(displayTitle, isSeries = true, siteTrailer = siteTrailer)
@@ -3234,8 +3368,8 @@ class CimaNowProvider : MainAPI() {
     ) {
         callback(
             newExtractorLink(
-                source = "DEBUG CimaNow v11 | $info",
-                name = "DEBUG CimaNow v11 | $info",
+                source = "DEBUG CimaNow v12 | $info",
+                name = "DEBUG CimaNow v12 | $info",
                 url = "https://127.0.0.1/cimanow-debug.m3u8",
                 type = ExtractorLinkType.M3U8
             ) {

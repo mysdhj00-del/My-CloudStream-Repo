@@ -53,7 +53,17 @@
 // parallelism cap 4, progressive loadLinks emission, 8 s per-server
 // dig budget, canonical hierarchical category URLs (27 categories,
 // sitemap census) skipping one redirect per home row. Sections stay 141.
-version = 6
+// v7 (2026-12-31): home loads one section, rest all DIAG. Landing
+// fallback 200 accepted as success (zero cards, never solved), one
+// deferred solve per 10 min poisoned later rows, circuit breaker
+// condemned remaining rows, marker-less 403 never solve-eligible,
+// section DIAG cards pointed at /home/. v7: landing = challenge
+// everywhere, 403/503/429 solve-eligible, recovery solve from row 2
+// bounded by 60 s failure cooldown only, solved-mode clearance
+// reuse + plain cookie jar, breaker removed (every row can recover,
+// reset on success, no negative caching), fetch-ahead only on
+// all-duplicate pages, DIAG cards open their own record.
+version = 7
 
 android {
     namespace = "com.cimanow"
